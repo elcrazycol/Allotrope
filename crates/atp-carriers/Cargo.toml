@@ -1,0 +1,10 @@
+[package]
+name = "atp-carriers"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Allotrope carriers (M1: plain UDP scaffolding)"
+
+[dependencies]
+socket2.workspace = true
+tokio.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "atp-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Allotrope CLI: keygen, server, ping, echo, bench (M1 UDP PoC)"
+
+[[bin]]
+name = "atp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+atp-carriers.workspace = true
+atp-core.workspace = true
+clap.workspace = true
+hex.workspace = true
+tokio.workspace = true
