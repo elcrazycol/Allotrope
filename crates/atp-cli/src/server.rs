@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use atp_carriers::{
-    wrap, Carrier, MediaListener, TlsServerOptions, TlsWsListener, TlsWsServerStream, KIND_FRAME,
-    KIND_OSH_INIT, KIND_OSH_RESP,
+    wrap, Carrier, MediaListener, MediaShaping, TlsServerOptions, TlsWsListener, TlsWsServerStream,
+    KIND_FRAME, KIND_OSH_INIT, KIND_OSH_RESP,
 };
 use atp_core::crypto::IdentityKey;
 use atp_core::osh::OshServer;
@@ -361,6 +361,7 @@ pub async fn run_media(
     seed: Option<[u8; 32]>,
     verbose: bool,
     exit_l3: Option<Arc<ExitL3>>,
+    shaping: MediaShaping,
 ) -> Result<()> {
     let identity = load_or_generate_identity(seed);
     let pubkey = identity.public_bytes();
@@ -371,14 +372,15 @@ pub async fn run_media(
         .next()
         .ok_or_else(|| anyhow!("no addresses resolved for {bind}"))?;
 
-    let mut listener = MediaListener::bind(bind_addr)
+    let mut listener = MediaListener::bind_with_shaping(bind_addr, shaping)
         .await
         .context("failed to start DTLS/SRTP media listener")?;
 
     println!("pubkey={}", hex::encode(pubkey));
     println!(
-        "listening on {} (DTLS 1.2 + SRTP media carrier; STUN decoy responder)",
-        listener.local_addr()
+        "listening on {} (DTLS 1.2 + SRTP media carrier; STUN decoy responder; shaping {})",
+        listener.local_addr(),
+        shaping.name()
     );
     println!("press Ctrl-C to stop");
 
@@ -436,9 +438,12 @@ async fn handle_carrier_session(
     }
 
     let session = Session::from_established(&established);
-    let (config, l3_rx) = if exit_l3.is_some() {
+    let (config, l3_rx) = if let Some(exit) = &exit_l3 {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        (NodeConfig::server_l3(verbose, tx), Some(rx))
+        (
+            NodeConfig::server_l3(verbose, tx).with_l3_fec(exit.l3_fec),
+            Some(rx),
+        )
     } else {
         (NodeConfig::server(verbose), None)
     };

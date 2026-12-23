@@ -48,9 +48,147 @@ const RTP_HEADER_LEN: usize = 12;
 /// 48 kHz Opus-style payload type; timestamp advances by 20 ms (960 ticks).
 const RTP_PAYLOAD_TYPE: u8 = 111;
 const RTP_TIMESTAMP_STEP: u32 = 960;
+/// One-byte RTP header extension profile (RFC 5285), as used by WebRTC.
+const RTP_EXT_PROFILE: u16 = 0xBEDE;
 const SRTP_REPLAY_WINDOW: usize = 64;
 const DTLS_CERT_NAME: &str = "media.allotrope.local";
 const SRTP_EXPORT_LABEL: &str = "EXTRACTOR-dtls_srtp";
+
+/// Traffic shaping profile for the media carrier.
+///
+/// To keep interactive packets from looking like fixed-size tunnel frames, the
+/// sender adds an RFC 5285 RTP header extension (zero padding bytes, profile
+/// `0xBEDE`) so that small ATP frames match typical media packet sizes:
+/// * `Voice`: interactive frames are padded to 140–220 bytes;
+/// * `Video`: interactive frames are padded to 900–1200 bytes.
+///
+/// Bulk streams (`DATA_STREAM`) and ACKs are not padded. The receiver strips
+/// the extension transparently.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaShaping {
+    #[default]
+    Plain,
+    Voice,
+    Video,
+}
+
+impl MediaShaping {
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "plain" | "off" | "none" => Some(Self::Plain),
+            "voice" | "audio" => Some(Self::Voice),
+            "video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Voice => "voice",
+            Self::Video => "video",
+        }
+    }
+
+    fn pad_range(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Plain => None,
+            Self::Voice => Some((140, 220)),
+            Self::Video => Some((900, 1200)),
+        }
+    }
+}
+
+/// Only small interactive frames are padded (ATP frame types: DATAGRAM, FEC
+/// data/parity, PING, PONG, CTRL). Data streams and ACKs stay compact.
+fn should_shape_envelope(envelope: &[u8]) -> bool {
+    matches!(
+        envelope,
+        [crate::KIND_FRAME, ftype, ..] if matches!(*ftype, 1 | 4 | 5 | 6 | 7 | 8)
+    )
+}
+
+fn random_pad_target(lo: usize, hi: usize) -> usize {
+    if hi <= lo {
+        return lo;
+    }
+    let span = (hi - lo + 1) as u32;
+    lo + (rand::random::<u32>() % span) as usize
+}
+
+/// Build an RTP packet (fixed header + optional header-extension padding +
+/// payload) ready for SRTP encryption.
+fn build_rtp_packet(
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    envelope: &[u8],
+    shaping: MediaShaping,
+) -> Vec<u8> {
+    let mut ext_zeros = 0usize;
+    if let Some((lo, hi)) = shaping.pad_range() {
+        if should_shape_envelope(envelope) {
+            let target = random_pad_target(lo, hi);
+            let base = RTP_HEADER_LEN + envelope.len();
+            if target > base + 4 {
+                // 4-byte extension header + data rounded up to 32-bit words.
+                ext_zeros = (target - base - 4 + 3) & !3;
+            }
+        }
+    }
+    let has_ext = ext_zeros > 0;
+    let mut packet = Vec::with_capacity(
+        RTP_HEADER_LEN + if has_ext { 4 + ext_zeros } else { 0 } + envelope.len(),
+    );
+    // V=2; X bit set when the padding extension is present.
+    packet.push(if has_ext { 0x90 } else { 0x80 });
+    packet.push(RTP_PAYLOAD_TYPE & 0x7F);
+    packet.extend_from_slice(&seq.to_be_bytes());
+    packet.extend_from_slice(&timestamp.to_be_bytes());
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    if has_ext {
+        packet.extend_from_slice(&RTP_EXT_PROFILE.to_be_bytes());
+        packet.extend_from_slice(&((ext_zeros / 4) as u16).to_be_bytes());
+        packet.resize(packet.len() + ext_zeros, 0u8);
+    }
+    packet.extend_from_slice(envelope);
+    packet
+}
+
+/// Extract the RTP payload from a decrypted RTP packet, skipping CSRC entries,
+/// header extensions (X bit) and RTP padding (P bit).
+fn rtp_payload(plain: &[u8]) -> Option<&[u8]> {
+    if plain.len() < RTP_HEADER_LEN || !is_rtp_like(plain[0]) {
+        return None;
+    }
+    let cc = (plain[0] & 0x0F) as usize;
+    let mut offset = RTP_HEADER_LEN + cc * 4;
+    if offset > plain.len() {
+        return None;
+    }
+    if plain[0] & 0x10 != 0 {
+        if offset + 4 > plain.len() {
+            return None;
+        }
+        let words = u16::from_be_bytes([plain[offset + 2], plain[offset + 3]]) as usize;
+        offset = offset.checked_add(4 + words * 4)?;
+        if offset > plain.len() {
+            return None;
+        }
+    }
+    let mut end = plain.len();
+    if plain[0] & 0x20 != 0 {
+        if end <= offset {
+            return None;
+        }
+        let pad = plain[end - 1] as usize;
+        if pad == 0 || end - pad < offset {
+            return None;
+        }
+        end -= pad;
+    }
+    Some(&plain[offset..end])
+}
 
 /// webrtc-dtls uses rustls internally and needs a process-level crypto
 /// provider when rustls is built without its default backend selection.
@@ -273,6 +411,7 @@ pub struct MediaCarrier {
     timestamp: u32,
     ssrc: u32,
     profile: ProtectionProfile,
+    shaping: MediaShaping,
     /// Keeps the DTLS connection object alive for the session lifetime.
     _dtls: DTLSConn,
     /// Client-side router task; aborted when the carrier is dropped.
@@ -301,15 +440,12 @@ impl MediaCarrier {
         self.peer
     }
 
-    fn build_rtp(&mut self, payload: &[u8]) -> Vec<u8> {
-        let mut packet = Vec::with_capacity(RTP_HEADER_LEN + payload.len());
-        // V=2, P=0, X=0, CC=0; marker=0, payload type.
-        packet.push(0x80);
-        packet.push(RTP_PAYLOAD_TYPE & 0x7F);
-        packet.extend_from_slice(&self.seq.to_be_bytes());
-        packet.extend_from_slice(&self.timestamp.to_be_bytes());
-        packet.extend_from_slice(&self.ssrc.to_be_bytes());
-        packet.extend_from_slice(payload);
+    pub fn shaping(&self) -> MediaShaping {
+        self.shaping
+    }
+
+    fn build_rtp(&mut self, envelope: &[u8]) -> Vec<u8> {
+        let packet = build_rtp_packet(self.seq, self.timestamp, self.ssrc, envelope, self.shaping);
         self.seq = self.seq.wrapping_add(1);
         self.timestamp = self.timestamp.wrapping_add(RTP_TIMESTAMP_STEP);
         packet
@@ -320,10 +456,7 @@ impl MediaCarrier {
             return None;
         }
         let plain = self.remote_ctx.decrypt_rtp(datagram).ok()?;
-        if plain.len() < RTP_HEADER_LEN || !is_rtp_like(plain[0]) {
-            return None;
-        }
-        let payload = &plain[RTP_HEADER_LEN..];
+        let payload = rtp_payload(&plain)?;
         let (kind, data) = unwrap(payload).ok()?;
         Some((kind, data.to_vec()))
     }
@@ -400,8 +533,16 @@ fn spawn_client_router(
 }
 
 /// Connect to a media server over UDP, complete a DTLS 1.2 handshake with
-/// `use_srtp`, derive SRTP keys and return the carrier.
+/// `use_srtp`, derive SRTP keys and return the carrier with `Plain` shaping.
 pub async fn connect_media(server: SocketAddr) -> io::Result<MediaCarrier> {
+    connect_media_with_shaping(server, MediaShaping::Plain).await
+}
+
+/// Like [`connect_media`], with an outbound media shaping profile.
+pub async fn connect_media_with_shaping(
+    server: SocketAddr,
+    shaping: MediaShaping,
+) -> io::Result<MediaCarrier> {
     ensure_crypto_provider();
     let bind_addr: SocketAddr = if server.is_ipv6() {
         "[::]:0".parse().expect("valid IPv6 bind addr")
@@ -445,6 +586,7 @@ pub async fn connect_media(server: SocketAddr) -> io::Result<MediaCarrier> {
         timestamp,
         ssrc,
         profile: pair.profile,
+        shaping,
         _dtls: dtls,
         router: Some(router),
     })
@@ -467,13 +609,20 @@ pub struct MediaListener {
 }
 
 impl MediaListener {
+    /// Bind with `Plain` outbound shaping.
     pub async fn bind(bind: SocketAddr) -> io::Result<Self> {
+        Self::bind_with_shaping(bind, MediaShaping::Plain).await
+    }
+
+    /// Bind with a shaping profile applied to outbound interactive frames of
+    /// every accepted session.
+    pub async fn bind_with_shaping(bind: SocketAddr, shaping: MediaShaping) -> io::Result<Self> {
         ensure_crypto_provider();
         let socket = Arc::new(bind_udp(bind, DEFAULT_RECV_BUF)?);
         let local_addr = socket.local_addr()?;
         let server_cert = new_dtls_certificate()?;
         let (established_tx, established_rx) = mpsc::channel::<MediaCarrier>(64);
-        tokio::spawn(media_router(socket, server_cert, established_tx));
+        tokio::spawn(media_router(socket, server_cert, shaping, established_tx));
         Ok(Self {
             local_addr,
             established: established_rx,
@@ -493,6 +642,7 @@ impl MediaListener {
 async fn media_router(
     socket: Arc<UdpSocket>,
     server_cert: Certificate,
+    shaping: MediaShaping,
     established_tx: mpsc::Sender<MediaCarrier>,
 ) {
     let mut peers: HashMap<SocketAddr, PeerEntry> = HashMap::new();
@@ -526,7 +676,9 @@ async fn media_router(
                 let cert = server_cert.clone();
                 let est_tx = established_tx.clone();
                 tokio::spawn(async move {
-                    match accept_peer_dtls(socket_clone, addr, dtls_rx, media_rx, cert).await {
+                    match accept_peer_dtls(socket_clone, addr, dtls_rx, media_rx, cert, shaping)
+                        .await
+                    {
                         Ok(carrier) => {
                             let _ = est_tx.send(carrier).await;
                         }
@@ -563,6 +715,7 @@ async fn accept_peer_dtls(
     dtls_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     media_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     cert: Certificate,
+    shaping: MediaShaping,
 ) -> io::Result<MediaCarrier> {
     let conn = Arc::new(PeerConn {
         socket: Arc::clone(&socket),
@@ -596,6 +749,7 @@ async fn accept_peer_dtls(
         timestamp,
         ssrc,
         profile: pair.profile,
+        shaping,
         _dtls: dtls,
         router: None,
     })
@@ -687,5 +841,94 @@ mod tests {
         drop(client);
         let accepted = server.await.unwrap().expect("accept timeout");
         assert!(accepted.is_some());
+    }
+
+    #[test]
+    fn shaping_pads_interactive_frames_and_strips_extension() {
+        let env = vec![KIND_FRAME, 1, 0xaa, 0xbb, 0xcc]; // DataDgram frame marker
+
+        let plain = build_rtp_packet(7, 960, 42, &env, MediaShaping::Plain);
+        assert_eq!(plain[0], 0x80);
+        assert_eq!(plain.len(), 12 + env.len());
+        assert_eq!(rtp_payload(&plain).unwrap(), &env[..]);
+
+        let voice = build_rtp_packet(7, 960, 42, &env, MediaShaping::Voice);
+        assert_eq!(voice[0] & 0x10, 0x10); // X bit set
+        assert!(
+            (140..=223).contains(&voice.len()),
+            "voice len {}",
+            voice.len()
+        );
+        assert_eq!(rtp_payload(&voice).unwrap(), &env[..]);
+
+        let video = build_rtp_packet(7, 960, 42, &env, MediaShaping::Video);
+        assert_eq!(video[0] & 0x10, 0x10);
+        assert!(
+            (900..=1203).contains(&video.len()),
+            "video len {}",
+            video.len()
+        );
+        assert_eq!(rtp_payload(&video).unwrap(), &env[..]);
+
+        // Bulk DATA_STREAM frames and ACKs are not padded.
+        let mut bulk_env = vec![KIND_FRAME, 2];
+        bulk_env.extend_from_slice(&[0u8; 64]);
+        let bulk = build_rtp_packet(8, 960, 42, &bulk_env, MediaShaping::Voice);
+        assert_eq!(bulk[0], 0x80);
+        assert_eq!(bulk.len(), 12 + bulk_env.len());
+
+        let mut ack_env = vec![KIND_FRAME, 3];
+        ack_env.extend_from_slice(&[0u8; 20]);
+        let ack = build_rtp_packet(9, 960, 42, &ack_env, MediaShaping::Video);
+        assert_eq!(ack[0], 0x80);
+
+        // Parsing rejects truncated/invalid packets.
+        assert!(rtp_payload(&voice[..10]).is_none());
+        assert!(rtp_payload(&[0u8; 12]).is_none());
+    }
+
+    #[tokio::test]
+    async fn voice_and_video_shaping_roundtrip_over_srtp() {
+        let mut listener =
+            MediaListener::bind_with_shaping("127.0.0.1:0".parse().unwrap(), MediaShaping::Voice)
+                .await
+                .unwrap();
+        let addr = listener.local_addr();
+
+        let server = tokio::spawn(async move {
+            let mut carrier = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("carrier");
+            assert_eq!(carrier.shaping(), MediaShaping::Voice);
+            let (kind, payload) = timeout(Duration::from_secs(5), carrier.recv())
+                .await
+                .expect("recv timeout")
+                .unwrap()
+                .unwrap();
+            carrier.send(kind, &payload).await.unwrap();
+        });
+
+        let mut client = timeout(
+            Duration::from_secs(5),
+            connect_media_with_shaping(addr, MediaShaping::Video),
+        )
+        .await
+        .expect("connect timeout")
+        .unwrap();
+        assert_eq!(client.shaping(), MediaShaping::Video);
+
+        // A small DataDgram-looking ATP frame: padded to video size outbound,
+        // voice size on the reply, and stripped transparently on both sides.
+        let payload = vec![1u8, 0xde, 0xad, 0xbe, 0xef];
+        client.send(KIND_FRAME, &payload).await.unwrap();
+        let (kind, got) = timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("recv timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, KIND_FRAME);
+        assert_eq!(got, payload);
+        server.await.unwrap();
     }
 }

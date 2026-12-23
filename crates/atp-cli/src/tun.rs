@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::node::NodeHandle;
+use crate::node::{L3FecConfig, NodeHandle};
 
 const UTUN_HEADER_LEN: usize = 4;
 const PKT_BUF_LEN: usize = 65536;
@@ -628,6 +628,7 @@ pub fn ipv4_dst(packet: &[u8]) -> Option<Ipv4Addr> {
 /// session that owns their destination IP (learned from the client's source IP).
 pub struct ExitL3 {
     pub ifname: String,
+    pub l3_fec: Option<L3FecConfig>,
     hub: Arc<Mutex<HashMap<IpAddr, mpsc::UnboundedSender<Vec<u8>>>>>,
     tun_writer: Arc<Mutex<TunWriter>>,
 }
@@ -639,6 +640,7 @@ impl ExitL3 {
         peer: Option<Ipv4Addr>,
         netmask: &str,
         mtu: u16,
+        l3_fec: Option<L3FecConfig>,
     ) -> io::Result<Self> {
         let dev = open_tun()?;
         configure_interface(dev.name(), local, peer, netmask, mtu)?;
@@ -667,6 +669,7 @@ impl ExitL3 {
         });
         Ok(Self {
             ifname,
+            l3_fec,
             hub,
             tun_writer: Arc::new(Mutex::new(writer)),
         })

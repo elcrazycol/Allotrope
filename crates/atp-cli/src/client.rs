@@ -37,6 +37,9 @@ pub struct CarrierArgs {
     /// WebSocket path used by the tunnel (must match the server's --ws-path).
     #[arg(long, default_value = "/api/events")]
     pub ws_path: String,
+    /// Media-carrier shaping profile: `plain`, `voice` or `video`.
+    #[arg(long, default_value = "plain")]
+    pub media_profile: String,
 }
 
 impl CarrierArgs {
@@ -99,12 +102,20 @@ async fn make_carrier(
             ))
         }
         "media" => {
-            let carrier = atp_carriers::connect_media(server_addr)
+            let shaping =
+                atp_carriers::MediaShaping::parse(&opts.media_profile).ok_or_else(|| {
+                    anyhow!(
+                        "invalid --media-profile {:?}; expected `plain`, `voice` or `video`",
+                        opts.media_profile
+                    )
+                })?;
+            let carrier = atp_carriers::connect_media_with_shaping(server_addr, shaping)
                 .await
                 .with_context(|| format!("DTLS/SRTP connect to {server_addr} failed"))?;
             let label = format!(
-                "dtls-srtp (DTLS 1.2 + {}, UDP media)",
-                carrier.profile_name()
+                "dtls-srtp (DTLS 1.2 + {}, UDP media, shaping {})",
+                carrier.profile_name(),
+                shaping.name()
             );
             Ok((Box::new(carrier), label))
         }
@@ -561,6 +572,7 @@ pub async fn run_tun(
     routes: &str,
     no_config: bool,
     verbose: bool,
+    l3_fec: Option<crate::node::L3FecConfig>,
 ) -> Result<()> {
     if !(opts.is_tls() || opts.is_media()) {
         bail!("`atp tun` requires `--carrier tls` or `--carrier media`");
@@ -607,7 +619,7 @@ pub async fn run_tun(
         conn.carrier,
         conn.session,
         NodeRole::Client,
-        NodeConfig::client_l3(verbose, tun_tx),
+        NodeConfig::client_l3(verbose, tun_tx).with_l3_fec(l3_fec),
     );
     let (mut reader, mut writer) = dev.split();
 

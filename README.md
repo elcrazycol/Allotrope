@@ -14,12 +14,12 @@
 
 | Этап | Статус |
 |---|---|
-| **M0** Дизайн | ✅ `docs/DESIGN.md` v0.5 |
+| **M0** Дизайн | ✅ `docs/DESIGN.md` v0.6 |
 | **M1** Ядро + plain UDP PoC | ✅ OSH (X25519+ML-KEM-768), AEAD-кадры, anti-replay, RS-FEC, надёжные потоки (ACK/SACK, ARQ, NewReno), CLI `ping`/`echo`/`bench` |
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
-| **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks` |
+| **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
 | **M4** Пул, auto-select, миграция | ⏳ |
-| **M5** TUN-клиенты Windows/macOS/Android | 🟡 частично: L3 data plane в Node, `atp tun` (macOS `utun`, Linux `/dev/net/tun`), exit `--tun-address`; Windows Wintun и Android VpnService — следующие |
+| **M5** TUN-клиенты Windows/macOS/Android | 🟡 частично: L3 data plane + FEC (`--l3-fec`), `atp tun` (macOS `utun`, Linux `/dev/net/tun`), exit `--tun-address`; Windows Wintun и Android VpnService — следующие |
 | **M6** QUIC/CDN/survival | ⏳ |
 
 ### M2: что именно сделано (и чего пока нет)
@@ -48,9 +48,13 @@
 - **CLI `--carrier media`** для `server`, `ping`, `echo`, `bench`, `socks`. SOCKS5-прокси работает поверх медиа-носителя (ATP-потоки едут в SRTP-датаграммах).
 - Серверное ядро для медиа использует тот же OSH + мультиплексированный `Node`, что и TLS-носитель; общий server-session обработчик для всех носителей.
 
+Полировка M3 (сделано):
+- **Медиа-шейпинг** `--media-profile plain|voice|video` (на сервере и клиенте, для media-носителя): интерактивные ATP-кадры (DataDgram, FEC-шарды, Ping/Pong, Ctrl) дополняются RTP header extension (RFC 5285, профиль `0xBEDE`, X-бит) до типичных медиа-размеров: `voice` → 140–220 байт, `video` → 900–1200 байт (RTP-пакет целиком, с округлением extension до 32-битных слов). Расширение входит в RTP-заголовок и аутентифицируется SRTP; приёмник снимает его прозрачно (`rtp_payload`). Bulk `DATA_STREAM` и ACK не паддятся, чтобы не раздувать пропускную способность.
+- В `echo`/`ping` поверх `voice`/`video` подтверждена работа SRTP с RTP-расширением; bench с `voice` ≈ 38 MiB/s (bulk не затронут).
+
 Ограничения M3-PoC:
 - Нет полноценного ICE (только STUN-ответ), RTCP, renegotiation, DTLS 1.3; клиент не проверяет DTLS-сертификат (`insecure_skip_verify`, как в WebRTC — аутентификация идёт через Ed25519-подпись в OSH).
-- Пока нет шейпинга под медиа-профиль (padding/размеры/каденция 20 мс) и пейсинга — это следующий шаг полировки M3; текущие пакеты меньше типичного видео/аудио и без фонового «комфортного шума».
+- Шейпинг пока статический (padding по профилю, без 20-мс каденции, пейсинга и фонового «комфортного шума»); профиль не меняется на лету в зависимости от сети.
 - Не реализована поддержка реальных браузерных/WebRTC-пиров (ICE/SDP/DTLS role negotiation) — это наш собственный клиент с WebRTC-совместимым wire image.
 
 ### M5 (частично): L3/TUN — полный туннель для IPv4
@@ -62,14 +66,15 @@
   - Linux: `/dev/net/tun` (`IFF_TUN | IFF_NO_PI`), настройка через `ip addr`/`ip link`/`ip route`.
   - По умолчанию добавляет `0.0.0.0/1` и `128.0.0.0/1` (полный туннель), можно `--routes ...` или `--routes none`; `--no-config` — только устройство.
 - **Exit-узел**: `atp server --carrier tls|media ... --tun-address 10.7.0.1 [--tun-peer 10.7.0.2] [--tun-netmask 255.255.255.0] [--tun-mtu 1280]` создаёт TUN на сервере и подключает L3 к каждой сессии; proxy/ping/bench продолжают работать на том же узле.
+- **FEC для L3-датаграмм** (полировка): `--l3-fec K+R[@flush_ms]` (по умолчанию `4+1`, `flush_ms=2`; `none` отключает) на `atp tun` и exit-сервере. `Node` батчит исходящие IP-пакеты в блоки K и шлёт R шардов чётности (`Session::seal_fec_block`), неполный блок сбрасывается таймером (одиночный пакет дублируется паритетом r=1); приёмная сторона восстанавливает потерянные шарды через Reed-Solomon. Тест с симуляцией потери первого шарда подтверждает доставку всех пакетов.
 - **Регрессия**: SOCKS5/ping/echo/bench без `--tun-address` работают как раньше.
 
 Ограничения M5-части:
 - **Windows Wintun и Android VpnService ещё не реализованы** (следующий шаг M5b); `atp tun` на этих ОС вернёт понятную ошибку.
 - Только IPv4 (IPv6-маршрутизация и dual-stack — позже); DNS не настраивается автоматически (используйте DNS-сервер, маршрутизируемый через туннель, например 1.1.1.1:53).
 - Forwarding/NAT на exit-хосте включаются вручную (см. ниже); маршруты, добавленные `atp tun`, автоматически не удаляются.
-- FEC для L3-датаграмм пока не включён в `Node` (FEC-ядро готово и покрыто тестами; батчинг/FEC для `INTERACTIVE` — в полировке).
-- Реальное создание `utun`/TUN в этой среде не запускалось (нет root): путь устройства проверен компиляцией и обработкой `EPERM`, а L3-плоскость — in-memory тестом `client Node ↔ server Node`; перед продакшеном нужен ручной прогон под root на macOS/Linux.
+- FEC L3 работает только для `DATA_DGRAM`-потока; доп. дублирование критичных игровых пакетов (dual-path/dup) и адаптивный выбор K+R по потерям — позже.
+- Реальное создание `utun`/TUN в этой среде не запускалось (нет root): путь устройства проверен компиляцией и обработкой `EPERM`, а L3-плоскость — in-memory тестами `client Node ↔ server Node`; перед продакшеном нужен ручной прогон под root на macOS/Linux.
 
 ## Быстрый старт
 
@@ -110,9 +115,13 @@ curl --cacert certs/ca.pem --resolve localhost:4433:127.0.0.1 https://localhost:
 $BIN server --carrier media --bind 0.0.0.0:4433 --seed "$SEED"
 
 # Клиент
-$BIN ping  --server 127.0.0.1:4433 --pubkey "$PUB" --carrier media --count 20
-$BIN echo  --server 127.0.0.1:4433 --pubkey "$PUB" --carrier media --message "hello media"
+# Клиент (шейпинг voice; по умолчанию plain)
+$BIN ping  --server 127.0.0.1:4433 --pubkey "$PUB" --carrier media --media-profile voice --count 20
+$BIN echo  --server 127.0.0.1:4433 --pubkey "$PUB" --carrier media --media-profile voice --message "hello media"
 $BIN bench --server 127.0.0.1:4433 --pubkey "$PUB" --carrier media --size-mb 64
+
+# Сервер с voice-шейпингом:
+# $BIN server --carrier media --bind 0.0.0.0:4433 --seed "$SEED" --media-profile voice
 
 # SOCKS5 поверх DTLS-SRTP
 $BIN socks --server 127.0.0.1:4433 --pubkey "$PUB" --carrier media --listen 127.0.0.1:1080
@@ -130,14 +139,16 @@ sudo sysctl -w net.ipv4.ip_forward=1
 sudo iptables -t nat -A POSTROUTING -s 10.7.0.0/24 -o eth0 -j MASQUERADE
 # (на macOS: sudo sysctl -w net.inet.ip.forwarding=1 и правила pf для 10.7.0.0/24)
 
-# 2) Запустить узел с exit-TUN (carrier tls или media)
+# 2) Запустить узел с exit-TUN (carrier tls или media) и FEC 4+1 для L3
 sudo $BIN server --carrier media --bind 0.0.0.0:4433 --seed "$SEED" \
-  --tun-address 10.7.0.1 --tun-peer 10.7.0.2 --tun-netmask 255.255.255.0 --tun-mtu 1280
+  --tun-address 10.7.0.1 --tun-peer 10.7.0.2 --tun-netmask 255.255.255.0 --tun-mtu 1280 \
+  --l3-fec 4+1 --media-profile voice
 
 # --- Клиент (macOS utun / Linux TUN; root) ---
 sudo $BIN tun --server <ip>:4433 --pubkey "$PUB" --carrier media \
-  --address 10.7.0.2 --peer 10.7.0.1 \
-  --routes 0.0.0.0/1,128.0.0.0/1 --mtu 1280
+  --address 10.7.0.2 --peer 10.7.0.1 --media-profile voice \
+  --routes 0.0.0.0/1,128.0.0.0/1 --mtu 1280 --l3-fec 4+1
+# --l3-fec none отключает FEC; формат K+R[@flush_ms], K=1..16, R=1..8
 
 # Проверка: весь IPv4-трафик (curl, ping, игры) идёт через туннель
 curl https://example.com/
@@ -161,7 +172,7 @@ $BIN bench --server 127.0.0.1:4433 --pubkey "$PUB" --size-mb 64
 
 ## Результаты проверки (локально, Apple Silicon arm64, release)
 
-- `cargo test --workspace`: **59 тестов** (38 core + 12 carriers + 9 CLI: proxy/SOCKS + tun + L3 Node), все зелёные; `cargo clippy` без замечаний.
+- `cargo test --workspace`: **63 теста** (38 core + 14 carriers + 11 CLI: proxy/SOCKS, tun, L3 Node, FEC, shaping), все зелёные; `cargo clippy` без замечаний.
 - **TLS/WS:** `openssl s_client` подтверждает `TLSv1.3`, `TLS_AES_256_GCM_SHA384`, `Verify return code: 0`; curl по HTTPS получает decoy-дашборд (200), `/admin` → 404, `/api/events` без Upgrade → 404, JS ссылается на `/api/events`.
 - **Ping/echo поверх TLS/WS:** OSH handshake ~0.4–0.7 мс (loopback), echo ~0.37 мс, ping p50 ~0.3–1.8 мс (loopback, с шумом планировщика).
 - **Bench поверх TLS/WS:** 16 МиБ ≈ 58 МиБ/с (~485 Мбит/с), 64 МиБ ≈ 65.5 МиБ/с (~550 Мбит/с) — практически как plain UDP (ядро и WS-обвязка не стали узким местом на loopback).
@@ -183,11 +194,11 @@ crates/
                   #   proxy_proto.rs — SOCKS5 и control-кодеки
                   #   tun.rs — utun (macOS), /dev/net/tun (Linux), маршруты, ExitL3
 docs/
-  DESIGN.md       # дизайн-док v0.5
+  DESIGN.md       # дизайн-док v0.6
 ```
 
 ## Дальше
 
 - **M5b:** Windows Wintun-клиент и Android `VpnService` (тот же L3-план и `Node`), per-app split tunneling, kill switch, авто-очистка маршрутов.
-- **Полировка M3/M5:** медиа-профиль (padding/размеры/20-мс каденция, комфорт-шум), пейсинг, FEC для `INTERACTIVE`/L3, IPv6.
+- **Полировка (следующее):** 20-мс каденция и комфорт-шум для медиа-профиля, пейсинг, адаптивный FEC по потерям, IPv6/dual-stack, авто-DNS.
 - **M4:** пул серверов, карта сети, auto-select, ATTACH/миграция и dual-path.

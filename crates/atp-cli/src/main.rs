@@ -106,6 +106,12 @@ struct ServerArgs {
     /// MTU for the exit TUN interface.
     #[arg(long, default_value_t = 1280)]
     tun_mtu: u16,
+    /// FEC for L3 datagrams: `K+R` (e.g. `4+1`), optional `@flush_ms`, or `none`.
+    #[arg(long, default_value = "4+1")]
+    l3_fec: String,
+    /// Media-carrier shaping profile: `plain`, `voice` or `video`.
+    #[arg(long, default_value = "plain")]
+    media_profile: String,
 }
 
 #[derive(Args, Debug)]
@@ -132,6 +138,9 @@ struct TunArgs {
     no_config: bool,
     #[arg(long)]
     verbose: bool,
+    /// FEC for L3 datagrams: `K+R` (e.g. `4+1`), optional `@flush_ms`, or `none`.
+    #[arg(long, default_value = "4+1")]
+    l3_fec: String,
     #[command(flatten)]
     carrier: CarrierArgs,
 }
@@ -266,8 +275,11 @@ async fn main() -> Result<()> {
                     .tun_peer
                     .parse()
                     .with_context(|| format!("invalid --tun-peer {}", args.tun_peer))?;
-                let exit = tun::ExitL3::start(local, Some(peer), &args.tun_netmask, args.tun_mtu)
-                    .context("failed to create exit TUN (run as root / administrator)")?;
+                let l3_fec =
+                    node::parse_l3_fec(&args.l3_fec).map_err(|e| anyhow!("--l3-fec: {e}"))?;
+                let exit =
+                    tun::ExitL3::start(local, Some(peer), &args.tun_netmask, args.tun_mtu, l3_fec)
+                        .context("failed to create exit TUN (run as root / administrator)")?;
                 println!(
                     "exit TUN {} up: local {local}, peer {peer}, netmask {}, mtu {}",
                     exit.ifname, args.tun_netmask, args.tun_mtu
@@ -299,7 +311,16 @@ async fn main() -> Result<()> {
                     )
                     .await
                 }
-                "media" => server::run_media(&args.bind, seed, args.verbose, exit_l3).await,
+                "media" => {
+                    let shaping = atp_carriers::MediaShaping::parse(&args.media_profile)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "invalid --media-profile {:?}; expected `plain`, `voice` or `video`",
+                                args.media_profile
+                            )
+                        })?;
+                    server::run_media(&args.bind, seed, args.verbose, exit_l3, shaping).await
+                }
                 other => bail!("unknown --carrier {other:?}; expected `udp`, `tls` or `media`"),
             }
         }
@@ -358,6 +379,7 @@ async fn main() -> Result<()> {
         Command::Tun(args) => {
             let server_addr = resolve_addr(&args.server).await?;
             let pubkey = parse_hex32(&args.pubkey).context("invalid --pubkey")?;
+            let l3_fec = node::parse_l3_fec(&args.l3_fec).map_err(|e| anyhow!("--l3-fec: {e}"))?;
             client::run_tun(
                 &args.server,
                 server_addr,
@@ -370,6 +392,7 @@ async fn main() -> Result<()> {
                 &args.routes,
                 args.no_config,
                 args.verbose,
+                l3_fec,
             )
             .await
         }

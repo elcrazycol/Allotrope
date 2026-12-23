@@ -46,6 +46,67 @@ const BENCH_STREAM_ID: u32 = 1;
 /// Datagram flow id used by the L3 (TUN) forwarding plan.
 pub const L3_FLOW_ID: u32 = 0;
 
+/// FEC policy for L3 datagrams: blocks of `data_shards` packets are protected
+/// by `parity_shards` parity shards; a partial block is flushed after
+/// `flush_ms` milliseconds (or on the next 5 ms node tick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L3FecConfig {
+    pub data_shards: usize,
+    pub parity_shards: usize,
+    pub flush_ms: u64,
+}
+
+impl L3FecConfig {
+    pub fn new(data_shards: usize, parity_shards: usize, flush_ms: u64) -> Self {
+        Self {
+            data_shards,
+            parity_shards,
+            flush_ms,
+        }
+    }
+}
+
+/// Parse an L3 FEC spec: `K+R`, optionally `K+R@flush_ms`, or `none`.
+/// Returns `Ok(None)` when FEC is disabled.
+pub fn parse_l3_fec(spec: &str) -> std::result::Result<Option<L3FecConfig>, String> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("none") || spec.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let (block, flush) = match spec.split_once('@') {
+        Some((b, f)) => (b, Some(f)),
+        None => (spec, None),
+    };
+    let (k_str, r_str) = block
+        .split_once('+')
+        .ok_or_else(|| format!("invalid FEC spec {spec:?}; expected K+R, e.g. 4+1"))?;
+    let k: usize = k_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid FEC data shard count in {spec:?}"))?;
+    let r: usize = r_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid FEC parity shard count in {spec:?}"))?;
+    if !(1..=16).contains(&k) {
+        return Err("FEC K must be in 1..=16".to_string());
+    }
+    if !(1..=8).contains(&r) {
+        return Err("FEC R must be in 1..=8".to_string());
+    }
+    let flush_ms = match flush {
+        Some(f) => f
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid FEC flush time in {spec:?}"))?,
+        None => 2,
+    };
+    if !(1..=100).contains(&flush_ms) {
+        return Err("FEC flush_ms must be in 1..=100".to_string());
+    }
+    Ok(Some(L3FecConfig::new(k, r, flush_ms)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeRole {
     Client,
@@ -63,6 +124,8 @@ pub struct NodeConfig {
     /// `NodeHandle::send_ip` sends raw IP packets on that flow.
     pub l3_enabled: bool,
     pub l3_out: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Optional FEC protection for outbound L3 datagrams.
+    pub l3_fec: Option<L3FecConfig>,
 }
 
 impl NodeConfig {
@@ -73,6 +136,7 @@ impl NodeConfig {
             verbose,
             l3_enabled: false,
             l3_out: None,
+            l3_fec: None,
         }
     }
 
@@ -83,6 +147,7 @@ impl NodeConfig {
             verbose,
             l3_enabled: false,
             l3_out: None,
+            l3_fec: None,
         }
     }
 
@@ -93,6 +158,7 @@ impl NodeConfig {
             verbose,
             l3_enabled: true,
             l3_out: Some(l3_out),
+            l3_fec: None,
         }
     }
 
@@ -103,7 +169,14 @@ impl NodeConfig {
             verbose,
             l3_enabled: true,
             l3_out: Some(l3_out),
+            l3_fec: None,
         }
+    }
+
+    /// Enable (or disable) FEC protection for outbound L3 datagrams.
+    pub fn with_l3_fec(mut self, fec: Option<L3FecConfig>) -> Self {
+        self.l3_fec = fec;
+        self
     }
 }
 
@@ -303,6 +376,8 @@ pub struct Node {
     streams: HashMap<u32, StreamState>,
     bench: HashMap<u32, BenchUpload>,
     next_sid: u32,
+    l3_fec_pending: Vec<(u32, Vec<u8>)>,
+    l3_fec_first_at: Option<Instant>,
 }
 
 impl Node {
@@ -327,6 +402,8 @@ impl Node {
             streams: HashMap::new(),
             bench: HashMap::new(),
             next_sid: 1,
+            l3_fec_pending: Vec::new(),
+            l3_fec_first_at: None,
         };
         let task = tokio::spawn(async move {
             let verbose = node.config.verbose;
@@ -363,7 +440,45 @@ impl Node {
                 Step::Tick => {}
             }
 
+            if self.l3_fec_due(Instant::now()) {
+                self.flush_l3_fec().await?;
+            }
             self.pump_outgoing().await?;
+        }
+        Ok(())
+    }
+
+    fn l3_fec_due(&self, now: Instant) -> bool {
+        if self.l3_fec_pending.is_empty() {
+            return false;
+        }
+        let Some(fec) = self.config.l3_fec else {
+            return false;
+        };
+        if self.l3_fec_pending.len() >= fec.data_shards.max(1) {
+            return true;
+        }
+        self.l3_fec_first_at
+            .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(fec.flush_ms))
+            .unwrap_or(false)
+    }
+
+    /// Seal and send the currently buffered L3 datagrams as one FEC block.
+    /// A partial block becomes a smaller valid block; a single-packet block
+    /// with `r >= 1` is sent with one duplicate parity shard.
+    async fn flush_l3_fec(&mut self) -> Result<()> {
+        let Some(fec) = self.config.l3_fec else {
+            return Ok(());
+        };
+        if self.l3_fec_pending.is_empty() {
+            return Ok(());
+        }
+        let datagrams = std::mem::take(&mut self.l3_fec_pending);
+        self.l3_fec_first_at = None;
+        let r_eff = fec.parity_shards.min(datagrams.len().max(1)).max(1);
+        let frames = self.session.seal_fec_block(&datagrams, r_eff)?;
+        for frame in frames {
+            self.send_frame(&frame).await?;
         }
         Ok(())
     }
@@ -423,8 +538,18 @@ impl Node {
             }
             NodeCmd::SendIp(packet) => {
                 if self.config.l3_enabled {
-                    let frame = self.session.seal_datagram(L3_FLOW_ID, &packet)?;
-                    self.send_frame(&frame).await?;
+                    if let Some(fec) = self.config.l3_fec {
+                        if self.l3_fec_first_at.is_none() {
+                            self.l3_fec_first_at = Some(Instant::now());
+                        }
+                        self.l3_fec_pending.push((L3_FLOW_ID, packet));
+                        if self.l3_fec_pending.len() >= fec.data_shards.max(1) {
+                            self.flush_l3_fec().await?;
+                        }
+                    } else {
+                        let frame = self.session.seal_datagram(L3_FLOW_ID, &packet)?;
+                        self.send_frame(&frame).await?;
+                    }
                 }
             }
         }
@@ -698,16 +823,27 @@ mod tests {
     use atp_carriers::{unwrap, wrap};
     use atp_core::crypto::{IdentityKey, IdentityVerifier};
     use atp_core::osh::{OshClient, OshServer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tokio::time::timeout;
 
     struct ChanCarrier {
         tx: mpsc::UnboundedSender<Vec<u8>>,
         rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        /// If set, drops this many outbound frames (simulated packet loss).
+        drop_remaining: Option<Arc<AtomicUsize>>,
     }
 
     #[async_trait]
     impl Carrier for ChanCarrier {
         async fn send(&mut self, kind: u8, payload: &[u8]) -> std::io::Result<()> {
+            if let Some(counter) = &self.drop_remaining {
+                let current = counter.load(Ordering::SeqCst);
+                if current > 0 {
+                    counter.store(current - 1, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
             let _ = self.tx.send(wrap(kind, payload));
             Ok(())
         }
@@ -755,10 +891,12 @@ mod tests {
         let client_carrier = ChanCarrier {
             tx: c2s_tx,
             rx: s2c_rx,
+            drop_remaining: None,
         };
         let server_carrier = ChanCarrier {
             tx: s2c_tx,
             rx: c2s_rx,
+            drop_remaining: None,
         };
         let (client_node, client_task) = Node::spawn(
             Box::new(client_carrier),
@@ -793,5 +931,119 @@ mod tests {
 
         client_task.abort();
         server_task.abort();
+    }
+
+    type TestNodes = (
+        NodeHandle,
+        NodeHandle,
+        JoinHandle<()>,
+        JoinHandle<()>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    );
+
+    fn test_handshake() -> TestNodes {
+        let identity = IdentityKey::generate();
+        let verifier = IdentityVerifier::from_bytes(&identity.public_bytes()).unwrap();
+        let mut osh_server = OshServer::new(identity);
+        let osh_client = OshClient::start();
+        let (resp, server_est) = osh_server.respond(osh_client.init_bytes(), b"").unwrap();
+        let client_est = osh_client.finish(&resp, &verifier, b"").unwrap();
+
+        let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+        let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+        let (client_l3_tx, client_l3_rx) = mpsc::unbounded_channel();
+        let (server_l3_tx, server_l3_rx) = mpsc::unbounded_channel();
+        let drop = Arc::new(AtomicUsize::new(1));
+
+        let client_carrier = ChanCarrier {
+            tx: c2s_tx,
+            rx: s2c_rx,
+            drop_remaining: Some(drop),
+        };
+        let server_carrier = ChanCarrier {
+            tx: s2c_tx,
+            rx: c2s_rx,
+            drop_remaining: None,
+        };
+        let (client_node, client_task) = Node::spawn(
+            Box::new(client_carrier),
+            Session::from_established(&client_est),
+            NodeRole::Client,
+            NodeConfig::client_l3(false, client_l3_tx).with_l3_fec(Some(L3FecConfig::new(3, 1, 2))),
+        );
+        let (server_node, server_task) = Node::spawn(
+            Box::new(server_carrier),
+            Session::from_established(&server_est),
+            NodeRole::Server,
+            NodeConfig::server_l3(false, server_l3_tx),
+        );
+        (
+            client_node,
+            server_node,
+            client_task,
+            server_task,
+            client_l3_rx,
+            server_l3_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn l3_fec_recovers_lost_datagram_and_flushes_partial_blocks() {
+        let (client_node, _server_node, client_task, server_task, _client_rx, mut server_rx) =
+            test_handshake();
+
+        // First outbound frame is dropped by the simulated lossy link: it is
+        // FEC_DATA shard 0 of the first block of 3. The parity shard must
+        // reconstruct it.
+        let p0 = fake_ipv4([10, 7, 0, 2], [1, 1, 1, 1], b"packet-0");
+        let p1 = fake_ipv4([10, 7, 0, 2], [1, 1, 1, 1], b"packet-1");
+        let p2 = fake_ipv4([10, 7, 0, 2], [1, 1, 1, 1], b"packet-2");
+        for p in [&p0, &p1, &p2] {
+            client_node.send_ip(p.clone()).await.unwrap();
+        }
+
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..3 {
+            let pkt = timeout(Duration::from_secs(2), server_rx.recv())
+                .await
+                .expect("fec recovery timeout")
+                .expect("server l3 channel closed");
+            received.push(pkt);
+        }
+        received.sort();
+        let mut expected = vec![p0, p1, p2];
+        expected.sort();
+        assert_eq!(received, expected);
+
+        // Partial block (1 packet with K=3) is flushed by the timer.
+        let single = fake_ipv4([10, 7, 0, 2], [8, 8, 8, 8], b"partial");
+        client_node.send_ip(single.clone()).await.unwrap();
+        let got = timeout(Duration::from_millis(500), server_rx.recv())
+            .await
+            .expect("partial FEC flush timeout")
+            .expect("server l3 channel closed");
+        assert_eq!(got, single);
+
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[test]
+    fn parse_l3_fec_specs() {
+        assert_eq!(parse_l3_fec("none").unwrap(), None);
+        assert_eq!(parse_l3_fec("off").unwrap(), None);
+        assert_eq!(
+            parse_l3_fec("4+1").unwrap(),
+            Some(L3FecConfig::new(4, 1, 2))
+        );
+        assert_eq!(
+            parse_l3_fec("6+2@5").unwrap(),
+            Some(L3FecConfig::new(6, 2, 5))
+        );
+        assert!(parse_l3_fec("0+1").is_err());
+        assert!(parse_l3_fec("4").is_err());
+        assert!(parse_l3_fec("4+9").is_err());
+        assert!(parse_l3_fec("4+1@0").is_err());
     }
 }

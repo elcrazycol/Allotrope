@@ -23,7 +23,9 @@ pub mod stun;
 pub mod tls_ws;
 
 pub use certgen::{generate_dev_certs, write_dev_certs, DevCerts};
-pub use media::{connect_media, MediaCarrier, MediaListener};
+pub use media::{
+    connect_media, connect_media_with_shaping, MediaCarrier, MediaListener, MediaShaping,
+};
 pub use tls_ws::{
     connect_tls_ws, TlsClientOptions, TlsServerOptions, TlsWsClientStream, TlsWsListener,
     TlsWsServerStream, DEFAULT_WS_PATH,
