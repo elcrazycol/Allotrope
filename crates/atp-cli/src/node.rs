@@ -42,6 +42,8 @@ use crate::proxy_proto::{
 const TICK_MS: u64 = 5;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const BENCH_STREAM_ID: u32 = 1;
+/// Send an encrypted PING after 15 s of outbound silence (keeps UDP NAT maps alive).
+const DEFAULT_KEEPALIVE_MS: u64 = 15_000;
 
 /// Datagram flow id used by the L3 (TUN) forwarding plan.
 pub const L3_FLOW_ID: u32 = 0;
@@ -126,6 +128,9 @@ pub struct NodeConfig {
     pub l3_out: Option<mpsc::UnboundedSender<Vec<u8>>>,
     /// Optional FEC protection for outbound L3 datagrams.
     pub l3_fec: Option<L3FecConfig>,
+    /// Send an encrypted PING when no frame was sent for this many ms
+    /// (NAT keepalive / liveness). `0` disables.
+    pub keepalive_ms: u64,
 }
 
 impl NodeConfig {
@@ -137,7 +142,9 @@ impl NodeConfig {
             l3_enabled: false,
             l3_out: None,
             l3_fec: None,
+            keepalive_ms: 0,
         }
+        .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
     }
 
     pub fn server(verbose: bool) -> Self {
@@ -148,7 +155,9 @@ impl NodeConfig {
             l3_enabled: false,
             l3_out: None,
             l3_fec: None,
+            keepalive_ms: 0,
         }
+        .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
     }
 
     pub fn client_l3(verbose: bool, l3_out: mpsc::UnboundedSender<Vec<u8>>) -> Self {
@@ -159,7 +168,9 @@ impl NodeConfig {
             l3_enabled: true,
             l3_out: Some(l3_out),
             l3_fec: None,
+            keepalive_ms: 0,
         }
+        .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
     }
 
     pub fn server_l3(verbose: bool, l3_out: mpsc::UnboundedSender<Vec<u8>>) -> Self {
@@ -170,12 +181,20 @@ impl NodeConfig {
             l3_enabled: true,
             l3_out: Some(l3_out),
             l3_fec: None,
+            keepalive_ms: 0,
         }
+        .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
     }
 
     /// Enable (or disable) FEC protection for outbound L3 datagrams.
     pub fn with_l3_fec(mut self, fec: Option<L3FecConfig>) -> Self {
         self.l3_fec = fec;
+        self
+    }
+
+    /// Override the idle keepalive interval in milliseconds (`0` disables).
+    pub fn with_keepalive_ms(mut self, keepalive_ms: u64) -> Self {
+        self.keepalive_ms = keepalive_ms;
         self
     }
 }
@@ -378,6 +397,8 @@ pub struct Node {
     next_sid: u32,
     l3_fec_pending: Vec<(u32, Vec<u8>)>,
     l3_fec_first_at: Option<Instant>,
+    last_tx_at: Instant,
+    keepalive_counter: u64,
 }
 
 impl Node {
@@ -404,6 +425,8 @@ impl Node {
             next_sid: 1,
             l3_fec_pending: Vec::new(),
             l3_fec_first_at: None,
+            last_tx_at: Instant::now(),
+            keepalive_counter: 1,
         };
         let task = tokio::spawn(async move {
             let verbose = node.config.verbose;
@@ -442,6 +465,14 @@ impl Node {
 
             if self.l3_fec_due(Instant::now()) {
                 self.flush_l3_fec().await?;
+            }
+            if self.config.keepalive_ms > 0
+                && self.last_tx_at.elapsed() >= Duration::from_millis(self.config.keepalive_ms)
+            {
+                let cookie = self.keepalive_counter.to_be_bytes();
+                self.keepalive_counter = self.keepalive_counter.wrapping_add(1);
+                let frame = self.session.seal_ping(&cookie)?;
+                self.send_frame(&frame).await?;
             }
             self.pump_outgoing().await?;
         }
@@ -487,7 +518,9 @@ impl Node {
         self.carrier
             .send(KIND_FRAME, frame)
             .await
-            .map_err(|e| anyhow!("carrier send failed: {e}"))
+            .map_err(|e| anyhow!("carrier send failed: {e}"))?;
+        self.last_tx_at = Instant::now();
+        Ok(())
     }
 
     async fn send_control(&mut self, msg: CtrlMsg) -> Result<()> {
@@ -600,7 +633,9 @@ impl Node {
         };
         let now = Instant::now();
         let fast = match self.streams.get_mut(&ack.stream_id) {
-            Some(state) => state.sender.on_ack(ack.cum_ack, &ack.sacks, now),
+            Some(state) => state
+                .sender
+                .on_ack(ack.cum_ack, &ack.sacks, ack.window, now),
             None => Vec::new(),
         };
         for chunk in fast {
@@ -646,7 +681,7 @@ impl Node {
         } else {
             // Unknown/closed stream: acknowledge and discard so the peer's
             // StreamSender can drain instead of retransmitting forever.
-            encode_ack_payload(sid, offset.saturating_add(data.len() as u64), &[])
+            encode_ack_payload(sid, offset.saturating_add(data.len() as u64), u32::MAX, &[])
         };
 
         let frame = self.session.seal_ack(&ack_payload)?;
@@ -970,7 +1005,9 @@ mod tests {
             Box::new(client_carrier),
             Session::from_established(&client_est),
             NodeRole::Client,
-            NodeConfig::client_l3(false, client_l3_tx).with_l3_fec(Some(L3FecConfig::new(3, 1, 2))),
+            NodeConfig::client_l3(false, client_l3_tx)
+                .with_l3_fec(Some(L3FecConfig::new(3, 1, 2)))
+                .with_keepalive_ms(10),
         );
         let (server_node, server_task) = Node::spawn(
             Box::new(server_carrier),

@@ -3,8 +3,10 @@
 //!
 //! Wire payloads:
 //! * `DATA_STREAM`: `[stream_id u32][offset u64][data...]`
-//! * `ACK`: `[stream_id u32][cum_ack u64][num_sacks u8]` followed by
-//!   `num_sacks` pairs `[start u64][end u64]` (absolute byte offsets).
+//! * `ACK`: `[stream_id u32][cum_ack u64][recv_window u32][num_sacks u8]`
+//!   followed by `num_sacks` pairs `[start u64][end u64]` (absolute byte
+//!   offsets). `recv_window` is the free receive-buffer space in bytes and
+//!   provides stream-level flow control.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -14,10 +16,15 @@ use crate::error::{Error, Result};
 
 /// Default maximum stream payload per ATP frame (keeps IPv4/UDP under 1280).
 pub const DEFAULT_MSS: usize = 1100;
+/// Default per-stream receive window (32 MiB). Advertised in ACKs.
+pub const DEFAULT_STREAM_WINDOW: usize = 32 * 1024 * 1024;
 /// Maximum SACK ranges carried in one ACK frame.
 pub const MAX_SACK_RANGES: usize = 8;
 const STREAM_HDR_LEN: usize = 12;
-const ACK_HDR_LEN: usize = 13;
+/// stream_id (4) + cum_ack (8) + recv_window (4) + num_sacks (1).
+const ACK_HDR_LEN: usize = 17;
+/// Number of bytes SACKed beyond a hole before triggering fast retransmit.
+const FAST_RETRANSMIT_THRESHOLD_BYTES: u64 = 3 * DEFAULT_MSS as u64;
 
 pub fn encode_stream_payload(stream_id: u32, offset: u64, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(STREAM_HDR_LEN + data.len());
@@ -47,11 +54,17 @@ pub fn decode_stream_payload(payload: &[u8]) -> Result<(u32, u64, &[u8])> {
 }
 
 /// Encode an ACK payload.
-pub fn encode_ack_payload(stream_id: u32, cum_ack: u64, sacks: &[(u64, u64)]) -> Vec<u8> {
+pub fn encode_ack_payload(
+    stream_id: u32,
+    cum_ack: u64,
+    recv_window: u32,
+    sacks: &[(u64, u64)],
+) -> Vec<u8> {
     let sacks = &sacks[..sacks.len().min(MAX_SACK_RANGES)];
     let mut out = Vec::with_capacity(ACK_HDR_LEN + sacks.len() * 16);
     out.extend_from_slice(&stream_id.to_be_bytes());
     out.extend_from_slice(&cum_ack.to_be_bytes());
+    out.extend_from_slice(&recv_window.to_be_bytes());
     out.push(sacks.len() as u8);
     for &(start, end) in sacks {
         out.extend_from_slice(&start.to_be_bytes());
@@ -65,6 +78,8 @@ pub fn encode_ack_payload(stream_id: u32, cum_ack: u64, sacks: &[(u64, u64)]) ->
 pub struct AckPayload {
     pub stream_id: u32,
     pub cum_ack: u64,
+    /// Free bytes in the receiver's reassembly buffer (flow-control window).
+    pub window: u32,
     pub sacks: Vec<(u64, u64)>,
 }
 
@@ -84,7 +99,8 @@ pub fn decode_ack_payload(payload: &[u8]) -> Result<AckPayload> {
         payload[10],
         payload[11],
     ]);
-    let num = payload[12] as usize;
+    let window = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+    let num = payload[16] as usize;
     if num > MAX_SACK_RANGES {
         return Err(Error::Malformed("too many SACK ranges"));
     }
@@ -105,6 +121,7 @@ pub fn decode_ack_payload(payload: &[u8]) -> Result<AckPayload> {
     Ok(AckPayload {
         stream_id,
         cum_ack,
+        window,
         sacks,
     })
 }
@@ -130,7 +147,7 @@ impl StreamReceiver {
             next_offset: 0,
             ooo: BTreeMap::new(),
             buffered_bytes: 0,
-            max_buffered_bytes: 32 * 1024 * 1024,
+            max_buffered_bytes: DEFAULT_STREAM_WINDOW,
         }
     }
 
@@ -231,7 +248,13 @@ impl StreamReceiver {
             }
             ranges.push((s, e));
         }
-        encode_ack_payload(self.stream_id, self.next_offset, &ranges)
+        let free = self.max_buffered_bytes.saturating_sub(self.buffered_bytes);
+        encode_ack_payload(
+            self.stream_id,
+            self.next_offset,
+            free.min(u32::MAX as usize) as u32,
+            &ranges,
+        )
     }
 }
 
@@ -266,6 +289,15 @@ pub struct StreamSender {
     in_flight: usize,
     cc: NewReno,
     dup_acks: u32,
+    /// Receiver-advertised free buffer space (flow control, bytes).
+    peer_window: usize,
+    /// Highest byte offset known to be SACKed (loss detection).
+    sack_high: u64,
+    /// While non-zero, the sender is in fast recovery until cum_ack reaches it.
+    recovery_high: u64,
+    /// Pacing token bucket (bytes), refilled at `cwnd / srtt`.
+    pacing_tokens: f64,
+    pacing_last: Option<Instant>,
 }
 
 impl StreamSender {
@@ -280,7 +312,21 @@ impl StreamSender {
             in_flight: 0,
             cc: NewReno::new(mss),
             dup_acks: 0,
+            peer_window: DEFAULT_STREAM_WINDOW,
+            sack_high: 0,
+            recovery_high: 0,
+            pacing_tokens: 0.0,
+            pacing_last: None,
         }
+    }
+
+    /// Pacing rate in bytes/sec (cwnd / srtt), or `None` until an RTT sample exists.
+    fn pacing_rate(&self) -> Option<f64> {
+        let srtt_ms = self.cc.srtt_ms()?;
+        if srtt_ms <= 0.0 {
+            return None;
+        }
+        Some(self.cc.cwnd() as f64 / (srtt_ms / 1000.0))
     }
 
     pub fn stream_id(&self) -> u32 {
@@ -344,14 +390,38 @@ impl StreamSender {
             return out;
         }
 
-        // 2. Send new data within the congestion window.
+        // 2. Pacing token bucket: refill at cwnd/srtt, capped at a small burst.
+        let pacing_rate = self.pacing_rate();
+        if let Some(rate) = pacing_rate {
+            let burst = (4 * self.mss) as f64;
+            match self.pacing_last {
+                Some(last) => {
+                    let dt = now.saturating_duration_since(last).as_secs_f64();
+                    self.pacing_tokens = (self.pacing_tokens + dt * rate).min(burst);
+                    self.pacing_last = Some(now);
+                }
+                None => {
+                    self.pacing_last = Some(now);
+                    self.pacing_tokens = burst;
+                }
+            }
+        }
+
+        // 3. Send new data within congestion, flow-control and pacing limits.
         while self.send_cursor < self.unsent.len() {
-            let cwnd = self.cc.cwnd();
-            if self.in_flight >= cwnd {
+            let limit = self.cc.cwnd().min(self.peer_window);
+            if self.in_flight >= limit {
+                break;
+            }
+            let mut allowed = limit - self.in_flight;
+            if pacing_rate.is_some() {
+                allowed = allowed.min(self.pacing_tokens.max(0.0) as usize);
+            }
+            if allowed == 0 {
                 break;
             }
             let remaining = self.unsent.len() - self.send_cursor;
-            let take = self.mss.min(remaining).min(cwnd - self.in_flight);
+            let take = self.mss.min(remaining).min(allowed);
             if take == 0 {
                 break;
             }
@@ -359,6 +429,9 @@ impl StreamSender {
             let data = self.unsent[self.send_cursor..self.send_cursor + take].to_vec();
             self.send_cursor += take;
             self.in_flight += take;
+            if pacing_rate.is_some() {
+                self.pacing_tokens -= take as f64;
+            }
             self.segments.insert(
                 offset,
                 Segment {
@@ -386,8 +459,10 @@ impl StreamSender {
         &mut self,
         cum_ack: u64,
         sacks: &[(u64, u64)],
+        peer_window: u32,
         now: Instant,
     ) -> Vec<OutgoingChunk> {
+        self.peer_window = peer_window as usize;
         let mut acked_bytes = 0usize;
         let mut rtt_sample_ms: Option<f64> = None;
 
@@ -410,8 +485,10 @@ impl StreamSender {
                 }
             }
         }
+        self.sack_high = self.sack_high.max(cum_ack);
 
-        // 2. SACK: only touch segments inside each advertised range.
+        // 2. SACK: only touch segments inside each advertised range, and
+        // remember the highest byte known to be at the receiver.
         for &(start, end) in sacks {
             if end <= start {
                 continue;
@@ -433,24 +510,59 @@ impl StreamSender {
                     }
                 }
             }
+            self.sack_high = self.sack_high.max(end);
         }
 
         if acked_bytes > 0 {
             self.in_flight = self.in_flight.saturating_sub(acked_bytes);
             self.cc.on_ack(acked_bytes, rtt_sample_ms);
             self.dup_acks = 0;
-            return Vec::new();
+        }
+
+        // Leave fast recovery once the cumulative ACK covers the recovery point.
+        if self.recovery_high != 0 && cum_ack >= self.recovery_high {
+            self.recovery_high = 0;
         }
 
         if self.segments.is_empty() {
             return Vec::new();
         }
 
-        // Duplicate ACK accounting for fast retransmit.
+        // 3. SACK-based loss detection: if plenty of data after the earliest
+        // unacknowledged segment has been SACKed, treat that segment as lost
+        // and retransmit it immediately instead of waiting for RTO.
+        if self.recovery_high == 0 {
+            if let Some((&offset, seg)) = self.segments.iter().next() {
+                let end = offset + seg.data.len() as u64;
+                let threshold = FAST_RETRANSMIT_THRESHOLD_BYTES.max(self.mss as u64 * 3);
+                if self.sack_high >= end.saturating_add(threshold) {
+                    self.recovery_high = self.sack_high;
+                    self.cc.on_fast_retransmit();
+                    if let Some(seg) = self.segments.get_mut(&offset) {
+                        let chunk = OutgoingChunk {
+                            offset: seg.offset,
+                            data: seg.data.clone(),
+                            retransmit: true,
+                        };
+                        seg.sent_at = Some(now);
+                        seg.retransmits += 1;
+                        return vec![chunk];
+                    }
+                }
+            }
+        }
+
+        if acked_bytes > 0 {
+            return Vec::new();
+        }
+
+        // 4. Duplicate-ACK fallback for ACKs without SACK information.
         self.dup_acks += 1;
-        if self.dup_acks == 3 {
-            self.cc.on_fast_retransmit();
-            if let Some((&offset, _)) = self.segments.iter().next() {
+        if self.dup_acks == 3 && self.recovery_high == 0 {
+            if let Some((&offset, seg)) = self.segments.iter().next() {
+                let end = offset + seg.data.len() as u64;
+                self.recovery_high = self.sack_high.max(end);
+                self.cc.on_fast_retransmit();
                 if let Some(seg) = self.segments.get_mut(&offset) {
                     let chunk = OutgoingChunk {
                         offset: seg.offset,
@@ -473,10 +585,11 @@ mod tests {
 
     #[test]
     fn ack_payload_roundtrip() {
-        let raw = encode_ack_payload(7, 12345, &[(12400, 13000), (15000, 16000)]);
+        let raw = encode_ack_payload(7, 12345, 1_048_576, &[(12400, 13000), (15000, 16000)]);
         let ack = decode_ack_payload(&raw).unwrap();
         assert_eq!(ack.stream_id, 7);
         assert_eq!(ack.cum_ack, 12345);
+        assert_eq!(ack.window, 1_048_576);
         assert_eq!(ack.sacks, vec![(12400, 13000), (15000, 16000)]);
         assert!(decode_ack_payload(&raw[..5]).is_err());
     }
@@ -583,7 +696,7 @@ mod tests {
             }
             if produced_ack {
                 let ack = decode_ack_payload(&rx.ack_payload()).unwrap();
-                let fast = tx.on_ack(ack.cum_ack, &ack.sacks, now);
+                let fast = tx.on_ack(ack.cum_ack, &ack.sacks, ack.window, now);
                 for chunk in fast {
                     let data = rx.ingest(chunk.offset, &chunk.data);
                     if !data.is_empty() {
@@ -599,5 +712,127 @@ mod tests {
         assert_eq!(received, payload);
         assert!(tx.is_drained());
         assert!(tx.cwnd() >= mss);
+    }
+
+    #[test]
+    fn flow_control_respects_peer_window() {
+        let mut tx = StreamSender::new(1, 1000);
+        tx.push(&vec![0u8; 20_000]);
+        let t0 = Instant::now();
+
+        // Initial cwnd (10 segments) limits the first burst.
+        let first = tx.poll(t0);
+        assert_eq!(first.len(), 10);
+        assert_eq!(tx.in_flight(), 10_000);
+
+        // ACK 1000 bytes but advertise a 4000-byte receive window: the sender
+        // still has 9000 bytes in flight, so it must not send anything new.
+        let _ = tx.on_ack(1000, &[], 4000, t0 + Duration::from_millis(10));
+        assert!(
+            tx.poll(t0 + Duration::from_millis(10)).is_empty(),
+            "sender exceeded peer-advertised window"
+        );
+
+        // After 8000 more bytes are acknowledged, in-flight is 1000; with a
+        // 4000-byte window only 3000 more bytes may be sent.
+        let _ = tx.on_ack(9000, &[], 4000, t0 + Duration::from_millis(20));
+        let more = tx.poll(t0 + Duration::from_millis(20));
+        assert_eq!(more.len(), 3);
+        assert_eq!(tx.in_flight(), 4000);
+    }
+
+    #[test]
+    fn sack_fast_retransmit_beats_rto() {
+        let mss = 1000usize;
+        let total = 10_000usize;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+
+        let mut tx = StreamSender::new(3, mss);
+        tx.push(&payload);
+        let mut rx = StreamReceiver::new(3);
+
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut received = Vec::new();
+        let mut dropped_first = false;
+        let mut ack_queue: Vec<Vec<u8>> = Vec::new();
+        let mut ticks = 0usize;
+
+        while !(tx.is_drained() && received.len() == total) {
+            ticks += 1;
+            assert!(ticks < 1000, "transfer did not finish");
+
+            for chunk in tx.poll(now) {
+                if chunk.offset == 0 && !chunk.retransmit && !dropped_first {
+                    dropped_first = true;
+                    continue; // drop the initial transmission of segment 0
+                }
+                let data = rx.ingest(chunk.offset, &chunk.data);
+                if !data.is_empty() {
+                    received.extend_from_slice(&data);
+                }
+                ack_queue.push(rx.ack_payload());
+            }
+
+            let acks = std::mem::take(&mut ack_queue);
+            for raw in acks {
+                let ack = decode_ack_payload(&raw).unwrap();
+                let fast = tx.on_ack(
+                    ack.cum_ack,
+                    &ack.sacks,
+                    ack.window,
+                    now + Duration::from_millis(1),
+                );
+                for chunk in fast {
+                    let data = rx.ingest(chunk.offset, &chunk.data);
+                    if !data.is_empty() {
+                        received.extend_from_slice(&data);
+                    }
+                    ack_queue.push(rx.ack_payload());
+                }
+            }
+
+            now += Duration::from_millis(5);
+        }
+
+        // RTO min is 200 ms; SACK fast retransmit must recover much faster.
+        let elapsed_ms = now.saturating_duration_since(t0).as_millis();
+        assert_eq!(received, payload);
+        assert!(tx.is_drained());
+        assert!(
+            elapsed_ms < 100,
+            "loss recovery took {elapsed_ms} ms; expected SACK fast retransmit, not RTO"
+        );
+    }
+
+    #[test]
+    fn pacing_smooths_bursts_after_rtt_sample() {
+        let mss = 1000usize;
+        let mut tx = StreamSender::new(1, mss);
+        tx.push(&vec![0u8; 100_000]);
+        let t0 = Instant::now();
+
+        // Initial congestion window: 10 segments before any RTT is known.
+        assert_eq!(tx.poll(t0).len(), 10);
+
+        // ACK one segment with a 50 ms RTT sample; cwnd grows to 11000 while
+        // 9000 bytes remain in flight.
+        let t_ack = t0 + Duration::from_millis(50);
+        let _ = tx.on_ack(1000, &[], 1_000_000, t_ack);
+
+        // Pacing starts: the initial burst is capped at 4*MSS.
+        let burst = tx.poll(t_ack);
+        assert!(!burst.is_empty());
+        assert!(burst.len() <= 4, "pacing burst too large: {}", burst.len());
+        // No time passed and tokens are exhausted (or cwnd is full): nothing more.
+        assert!(tx.poll(t_ack).is_empty());
+
+        // After 10 ms the bucket refills at roughly cwnd/srtt (~220 KB/s -> ~2 KB).
+        let after = tx.poll(t_ack + Duration::from_millis(10));
+        assert!(
+            after.len() <= 3,
+            "refill burst too large after 10 ms: {} chunks",
+            after.len()
+        );
     }
 }

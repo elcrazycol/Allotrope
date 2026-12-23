@@ -343,7 +343,7 @@ async fn pump_ack(
         if let Inbound::Ack(ack_payload) = event {
             let ack = decode_ack_payload(&ack_payload).context("bad ACK payload")?;
             if ack.stream_id == stream_id {
-                let fast = sender.on_ack(ack.cum_ack, &ack.sacks, Instant::now());
+                let fast = sender.on_ack(ack.cum_ack, &ack.sacks, ack.window, Instant::now());
                 for chunk in fast {
                     let frame = conn
                         .session

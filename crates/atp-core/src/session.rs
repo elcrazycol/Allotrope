@@ -538,7 +538,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
-        let ack_payload = crate::stream::encode_ack_payload(7, 106, &[(110, 120)]);
+        let ack_payload = crate::stream::encode_ack_payload(7, 106, 1_000_000, &[(110, 120)]);
         let ack = server.seal_ack(&ack_payload).unwrap();
         assert_eq!(
             client.open_frame(&ack).unwrap(),

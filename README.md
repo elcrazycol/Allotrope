@@ -14,7 +14,7 @@
 
 | Этап | Статус |
 |---|---|
-| **M0** Дизайн | ✅ `docs/DESIGN.md` v0.6 |
+| **M0** Дизайн | ✅ `docs/DESIGN.md` v0.7 |
 | **M1** Ядро + plain UDP PoC | ✅ OSH (X25519+ML-KEM-768), AEAD-кадры, anti-replay, RS-FEC, надёжные потоки (ACK/SACK, ARQ, NewReno), CLI `ping`/`echo`/`bench` |
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
 | **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
@@ -73,8 +73,20 @@
 - **Windows Wintun и Android VpnService ещё не реализованы** (следующий шаг M5b); `atp tun` на этих ОС вернёт понятную ошибку.
 - Только IPv4 (IPv6-маршрутизация и dual-stack — позже); DNS не настраивается автоматически (используйте DNS-сервер, маршрутизируемый через туннель, например 1.1.1.1:53).
 - Forwarding/NAT на exit-хосте включаются вручную (см. ниже); маршруты, добавленные `atp tun`, автоматически не удаляются.
-- FEC L3 работает только для `DATA_DGRAM`-потока; доп. дублирование критичных игровых пакетов (dual-path/dup) и адаптивный выбор K+R по потерям — позже.
+- **FEC L3 работает только для `DATA_DGRAM`-потока; доп. дублирование критичных игровых пакетов (dual-path/dup) и адаптивный выбор K+R по потерям — позже.
 - Реальное создание `utun`/TUN в этой среде не запускалось (нет root): путь устройства проверен компиляцией и обработкой `EPERM`, а L3-плоскость — in-memory тестами `client Node ↔ server Node`; перед продакшеном нужен ручной прогон под root на macOS/Linux.
+
+### Полировка ядра: надёжность и производительность
+
+Сделано:
+- **Flow control (ACK v2):** в ACK добавлено окно приёма (`recv_window u32`, свободный байт в reassembly-буфере, по умолчанию 32 МиБ); `StreamSender` ограничивает in-flight минимумом из `cwnd` и окна peer'а. Защищает от переполнения памяти на приёмнике и refusals под медленного потребителя.
+- **SACK-based fast recovery:** sender отслеживает `sack_high` и `recovery_high`; если после дыры SACK'нут достаточный объём данных (≥ max(3×MSS, 3×DEFAULT_MSS)), потерянный сегмент ретранслируется сразу, без ожидания RTO; cwnd режется один раз на эпизод, выход из recovery по кумулятивному ACK. Тест: потеря сегмента 0 восстанавливается за < 100 мс виртуального времени (RTO min = 200 мс).
+- **Pacing:** token bucket со скоростью `cwnd / srtt` и burst до 4×MSS (включается после первого RTT-замера); на loopback пропускная способность не страдает, на реальном RTT отправка сглаживается.
+- **Keepalive:** `Node` шлёт зашифрованный PING после 15 с исходящей тишины (настраивается `NodeConfig::with_keepalive_ms`, `0` — выкл.); сервер отвечает PONG; NAT-маппинги и liveness поддерживаются без прикладного трафика.
+- **Тесты:** 66 (41 core + 14 carriers + 11 CLI); новые: `flow_control_respects_peer_window`, `sack_fast_retransmit_beats_rto`, `pacing_smooths_bursts_after_rtt_sample`, keepalive участвует в L3/FEC in-memory тесте.
+- **E2E после изменений:** TLS/WS bench 64 МиБ ≈ 52.7 MiB/s (442 Мбит/с); media bench 64 МиБ ≈ 38.3 MiB/s (322 Мбит/с); media+`voice` 16 МиБ ≈ 38.0 MiB/s; SOCKS5 через TLS — 200 КиБ побайтово идентично.
+
+Осталось из «идеала»: 0-RTT resumption/тикеты и KEY_UPDATE для долгих сессий, адаптивный FEC/dup по потерям, reconnect/migration между носителями (M4), 20-мс каденция/комфорт-шум, IPv6 и реальные DPI-замеры.
 
 ## Быстрый старт
 
@@ -172,7 +184,7 @@ $BIN bench --server 127.0.0.1:4433 --pubkey "$PUB" --size-mb 64
 
 ## Результаты проверки (локально, Apple Silicon arm64, release)
 
-- `cargo test --workspace`: **63 теста** (38 core + 14 carriers + 11 CLI: proxy/SOCKS, tun, L3 Node, FEC, shaping), все зелёные; `cargo clippy` без замечаний.
+- `cargo test --workspace`: **66 тестов** (41 core + 14 carriers + 11 CLI: proxy/SOCKS, tun, L3 Node, FEC, shaping, flow control, fast recovery, pacing), все зелёные; `cargo clippy` без замечаний.
 - **TLS/WS:** `openssl s_client` подтверждает `TLSv1.3`, `TLS_AES_256_GCM_SHA384`, `Verify return code: 0`; curl по HTTPS получает decoy-дашборд (200), `/admin` → 404, `/api/events` без Upgrade → 404, JS ссылается на `/api/events`.
 - **Ping/echo поверх TLS/WS:** OSH handshake ~0.4–0.7 мс (loopback), echo ~0.37 мс, ping p50 ~0.3–1.8 мс (loopback, с шумом планировщика).
 - **Bench поверх TLS/WS:** 16 МиБ ≈ 58 МиБ/с (~485 Мбит/с), 64 МиБ ≈ 65.5 МиБ/с (~550 Мбит/с) — практически как plain UDP (ядро и WS-обвязка не стали узким местом на loopback).
@@ -194,11 +206,11 @@ crates/
                   #   proxy_proto.rs — SOCKS5 и control-кодеки
                   #   tun.rs — utun (macOS), /dev/net/tun (Linux), маршруты, ExitL3
 docs/
-  DESIGN.md       # дизайн-док v0.6
+  DESIGN.md       # дизайн-док v0.7
 ```
 
 ## Дальше
 
-- **M5b:** Windows Wintun-клиент и Android `VpnService` (тот же L3-план и `Node`), per-app split tunneling, kill switch, авто-очистка маршрутов.
-- **Полировка (следующее):** 20-мс каденция и комфорт-шум для медиа-профиля, пейсинг, адаптивный FEC по потерям, IPv6/dual-stack, авто-DNS.
+- **Полировка (следующее):** 0-RTT resumption/тикеты и KEY_UPDATE, адаптивный FEC/dup по потерям, 20-мс каденция и комфорт-шум медиа-профиля, IPv6/dual-stack, авто-DNS.
+- **M5b:** Windows Wintun и Android `VpnService` (когда дойдут руки) + kill switch, авто-очистка маршрутов.
 - **M4:** пул серверов, карта сети, auto-select, ATTACH/миграция и dual-path.
