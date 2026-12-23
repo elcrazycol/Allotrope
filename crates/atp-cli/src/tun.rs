@@ -603,90 +603,261 @@ pub fn add_route(name: &str, cidr: &str) -> io::Result<()> {
     }
 }
 
-/// Best-effort host route for the server IP via the original physical path, so
-/// that default routes pointing into the tunnel do not capture the carrier
-/// itself. Call this BEFORE adding default routes.
-pub fn ensure_server_bypass(server_ip: Ipv4Addr) {
-    #[cfg(target_os = "macos")]
-    {
-        let ip = server_ip.to_string();
-        if let Ok(out) = run_command(
-            "/sbin/route",
-            &["-n".to_string(), "get".to_string(), ip.clone()],
-        ) {
-            let mut gateway: Option<String> = None;
-            let mut interface: Option<String> = None;
-            for line in out.lines() {
-                let line = line.trim();
-                if let Some(v) = line.strip_prefix("gateway:") {
-                    gateway = Some(v.trim().to_string());
-                } else if let Some(v) = line.strip_prefix("interface:") {
-                    interface = Some(v.trim().to_string());
-                }
+/// Install a host route for the server IP via the current physical default
+/// gateway so the carrier traffic never enters our own TUN. Any stale /32
+/// route (e.g. left from another network) is replaced and the result is
+/// verified. Refuses to continue if the default route already points into
+/// another VPN/TUN interface.
+#[cfg(target_os = "macos")]
+pub fn ensure_server_bypass(server_ip: Ipv4Addr) -> io::Result<()> {
+    let ip = server_ip.to_string();
+    let route = "/sbin/route";
+
+    let parse = |out: &str| -> (Option<String>, Option<String>) {
+        let mut gateway = None;
+        let mut interface = None;
+        for line in out.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("gateway:") {
+                gateway = Some(v.trim().to_string());
+            } else if let Some(v) = line.strip_prefix("interface:") {
+                interface = Some(v.trim().to_string());
             }
-            if let Some(gw) = gateway {
-                if gw.parse::<Ipv4Addr>().is_ok() {
-                    let _ = run_command(
-                        "/sbin/route",
-                        &[
-                            "-n".to_string(),
-                            "add".to_string(),
-                            "-host".to_string(),
-                            ip,
-                            gw,
-                        ],
-                    );
-                }
-            } else if let Some(iface) = interface {
-                if !iface.starts_with("utun") {
-                    let _ = run_command(
-                        "/sbin/route",
-                        &[
-                            "-n".to_string(),
-                            "add".to_string(),
-                            "-host".to_string(),
-                            ip,
-                            "-interface".to_string(),
-                            iface,
-                        ],
-                    );
+        }
+        (gateway, interface)
+    };
+    let is_virtual = |iface: &str| {
+        iface.starts_with("utun")
+            || iface.starts_with("ipsec")
+            || iface.starts_with("ppp")
+            || iface.starts_with("gif")
+            || iface.starts_with("stf")
+    };
+
+    let def = run_command(route, &["-n".into(), "get".into(), "default".into()])
+        .map_err(|e| io::Error::other(format!("cannot read default route: {e}")))?;
+    let (def_gw, def_iface) = parse(&def);
+    let def_iface =
+        def_iface.ok_or_else(|| io::Error::other("cannot determine default interface"))?;
+    if is_virtual(&def_iface) {
+        return Err(io::Error::other(format!(
+            "default route goes through {def_iface} (another VPN/TUN is active); disable Mihomo/Amnezia/other tunnel before `atp tun`"
+        )));
+    }
+
+    // Prefer the existing route to the server if it is already physical
+    // (handles the case when the server is on a non-default interface).
+    let (mut target_gw, mut target_iface) = (def_gw, def_iface);
+    if let Ok(cur) = run_command(route, &["-n".into(), "get".into(), ip.clone()]) {
+        let (gw, iface) = parse(&cur);
+        if let Some(iface) = iface {
+            if !is_virtual(&iface) {
+                target_iface = iface;
+                if gw.is_some() {
+                    target_gw = gw;
                 }
             }
         }
+    }
+
+    // Replace a possibly stale host route from a previous network.
+    let _ = run_command(
+        route,
+        &["-n".into(), "delete".into(), "-host".into(), ip.clone()],
+    );
+    let mut installed = false;
+    if let Some(gw) = &target_gw {
+        if gw.parse::<Ipv4Addr>().is_ok()
+            && run_command(
+                route,
+                &[
+                    "-n".into(),
+                    "add".into(),
+                    "-host".into(),
+                    ip.clone(),
+                    gw.clone(),
+                ],
+            )
+            .is_ok()
+        {
+            installed = true;
+        }
+    }
+    if !installed {
+        run_command(
+            route,
+            &[
+                "-n".into(),
+                "add".into(),
+                "-host".into(),
+                ip.clone(),
+                "-interface".into(),
+                target_iface.clone(),
+            ],
+        )
+        .map_err(|e| {
+            io::Error::other(format!(
+                "cannot add bypass route for {ip} via {target_iface}: {e}"
+            ))
+        })?;
+    }
+
+    // Verify that the route to the server uses the physical interface.
+    let check = run_command(route, &["-n".into(), "get".into(), ip.clone()])?;
+    let (_, check_iface) = parse(&check);
+    if check_iface.as_deref() != Some(target_iface.as_str()) {
+        return Err(io::Error::other(format!(
+            "bypass route for {ip} resolved via {:?}, expected {target_iface}",
+            check_iface
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn ensure_server_bypass(server_ip: Ipv4Addr) -> io::Result<()> {
+    let ip = server_ip.to_string();
+    let is_virtual = |iface: &str| {
+        iface.starts_with("tun")
+            || iface.starts_with("tap")
+            || iface.starts_with("atp")
+            || iface.starts_with("wg")
+            || iface.starts_with("tailscale")
+    };
+    let parse_route = |out: &str| -> (Option<String>, Option<String>) {
+        let tokens: Vec<&str> = out.split_whitespace().collect();
+        let mut via = None;
+        let mut dev = None;
+        for (i, t) in tokens.iter().enumerate() {
+            if *t == "via" {
+                via = tokens.get(i + 1).map(|s| s.to_string());
+            } else if *t == "dev" {
+                dev = tokens.get(i + 1).map(|s| s.to_string());
+            }
+        }
+        (via, dev)
+    };
+
+    let def_out = run_command("ip", &["route".into(), "show".into(), "default".into()])?;
+    let def_line = def_out
+        .lines()
+        .next()
+        .ok_or_else(|| io::Error::other("no default route"))?;
+    let (def_gw, def_dev) = parse_route(def_line);
+    let def_dev = def_dev.ok_or_else(|| io::Error::other("default route has no dev"))?;
+    if is_virtual(&def_dev) {
+        return Err(io::Error::other(format!(
+            "default route goes through {def_dev} (another VPN/TUN is active); disable it before `atp tun`"
+        )));
+    }
+
+    let mut target_dev = def_dev;
+    let mut target_gw = def_gw;
+    if let Ok(cur) = run_command("ip", &["route".into(), "get".into(), ip.clone()]) {
+        let (gw, dev) = parse_route(&cur);
+        if let Some(dev) = dev {
+            if !is_virtual(&dev) {
+                target_dev = dev;
+                if gw.is_some() {
+                    target_gw = gw;
+                }
+            }
+        }
+    }
+
+    let mut args = vec![
+        "route".to_string(),
+        "replace".to_string(),
+        format!("{ip}/32"),
+    ];
+    if let Some(gw) = &target_gw {
+        if !gw.is_empty() {
+            args.push("via".into());
+            args.push(gw.clone());
+        }
+    }
+    args.push("dev".into());
+    args.push(target_dev.clone());
+    run_command("ip", &args).map_err(|e| {
+        io::Error::other(format!(
+            "cannot add bypass route for {ip} via {target_dev}: {e}"
+        ))
+    })?;
+
+    let check = run_command("ip", &["route".into(), "get".into(), ip.clone()])?;
+    let (_, check_dev) = parse_route(&check);
+    if check_dev.as_deref() != Some(target_dev.as_str()) {
+        return Err(io::Error::other(format!(
+            "bypass route for {ip} resolved via {:?}, expected {target_dev}",
+            check_dev
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn ensure_server_bypass(_server_ip: Ipv4Addr) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "server bypass route is not implemented on this platform yet",
+    ))
+}
+
+/// Remove a route previously added by [`add_route`] (best effort cleanup).
+pub fn remove_route(name: &str, cidr: &str) -> io::Result<()> {
+    let (network, mask, prefix) = parse_cidr(cidr)?;
+    #[cfg(target_os = "macos")]
+    {
+        if prefix == 32 {
+            run_command(
+                "/sbin/route",
+                &[
+                    "-n".into(),
+                    "delete".into(),
+                    "-host".into(),
+                    network.to_string(),
+                    "-interface".into(),
+                    name.to_string(),
+                ],
+            )?;
+        } else {
+            run_command(
+                "/sbin/route",
+                &[
+                    "-n".into(),
+                    "delete".into(),
+                    "-net".into(),
+                    network.to_string(),
+                    "-netmask".into(),
+                    mask.to_string(),
+                    "-interface".into(),
+                    name.to_string(),
+                ],
+            )?;
+        }
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        let ip = server_ip.to_string();
-        if let Ok(out) = run_command("ip", &["route".to_string(), "get".to_string(), ip.clone()]) {
-            let tokens: Vec<&str> = out.split_whitespace().collect();
-            let mut via: Option<&str> = None;
-            let mut dev: Option<&str> = None;
-            for (i, t) in tokens.iter().enumerate() {
-                if *t == "via" {
-                    via = tokens.get(i + 1).copied();
-                } else if *t == "dev" {
-                    dev = tokens.get(i + 1).copied();
-                }
-            }
-            if let (Some(gw), Some(iface)) = (via, dev) {
-                let _ = run_command(
-                    "ip",
-                    &[
-                        "route".to_string(),
-                        "replace".to_string(),
-                        format!("{ip}/32"),
-                        "via".to_string(),
-                        gw.to_string(),
-                        "dev".to_string(),
-                        iface.to_string(),
-                    ],
-                );
-            }
-        }
+        run_command(
+            "ip",
+            &[
+                "route".into(),
+                "del".into(),
+                format!("{network}/{prefix}"),
+                "dev".into(),
+                name.to_string(),
+            ],
+        )?;
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = server_ip;
+        let _ = (name, prefix);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "routes are not implemented on this platform yet",
+        ))
     }
 }
 

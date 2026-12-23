@@ -794,14 +794,23 @@ pub async fn run_tun(
         .parse()
         .with_context(|| format!("invalid --peer {peer}"))?;
 
+    // Open the TUN device first (fail fast if not root), but do NOT configure
+    // routes yet: carrier handshake must happen over the physical network.
     let dev = crate::tun::open_tun()
         .context("failed to open TUN device (run as root / administrator)")?;
     let ifname = dev.name().to_string();
+
+    let conn = connect(server_input, server_addr, opts, server_pub).await?;
+    print_connected(&conn);
+
+    let mut added_routes: Vec<String> = Vec::new();
     if !no_config {
         crate::tun::configure_interface(&ifname, local_ip, Some(peer_ip), netmask, mtu)
             .with_context(|| format!("failed to configure TUN interface {ifname}"))?;
         if let SocketAddr::V4(v4) = server_addr {
-            crate::tun::ensure_server_bypass(*v4.ip());
+            crate::tun::ensure_server_bypass(*v4.ip()).context(
+                "cannot install a bypass route for the server; refusing to route the carrier into the tunnel",
+            )?;
         }
         let routes_trimmed = routes.trim();
         if !routes_trimmed.eq_ignore_ascii_case("none") && !routes_trimmed.is_empty() {
@@ -810,8 +819,14 @@ pub async fn run_tun(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                crate::tun::add_route(&ifname, cidr)
-                    .with_context(|| format!("failed to add route {cidr} via {ifname}"))?;
+                if let Err(e) = crate::tun::add_route(&ifname, cidr) {
+                    for done in &added_routes {
+                        let _ = crate::tun::remove_route(&ifname, done);
+                    }
+                    return Err(e)
+                        .with_context(|| format!("failed to add route {cidr} via {ifname}"));
+                }
+                added_routes.push(cidr.to_string());
             }
         }
         println!(
@@ -821,11 +836,8 @@ pub async fn run_tun(
         println!("TUN {ifname} opened (no-config mode)");
     }
 
-    let conn = connect(server_input, server_addr, opts, server_pub).await?;
-    print_connected(&conn);
     let session_id = conn.session_id;
     let ticket = conn.ticket.clone();
-
     let (tun_tx, tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (node, mut node_task) = Node::spawn(
@@ -885,9 +897,15 @@ pub async fn run_tun(
         }
     };
     writer_task.abort();
-    println!("tun stopped ({reason})");
     if !no_config {
-        println!("note: routes added via {ifname} are not removed automatically");
+        for cidr in &added_routes {
+            if let Err(e) = crate::tun::remove_route(&ifname, cidr) {
+                if verbose {
+                    eprintln!("route cleanup {cidr} via {ifname}: {e}");
+                }
+            }
+        }
     }
+    println!("tun stopped ({reason})");
     Ok(())
 }
