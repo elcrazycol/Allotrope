@@ -22,8 +22,9 @@ use crate::proxy_proto;
 /// Carrier selection shared by client subcommands.
 #[derive(clap::Args, Debug, Clone)]
 pub struct CarrierArgs {
-    /// Carrier: `udp` (M1 plain UDP PoC, not stealthy) or `tls`
-    /// (TLS 1.3 + WebSocket with a decoy website).
+    /// Carrier: `udp` (M1 plain UDP PoC, not stealthy), `tls`
+    /// (TLS 1.3 + WebSocket with a decoy website) or `media`
+    /// (DTLS 1.2 + SRTP over UDP, WebRTC-style media transport).
     #[arg(long, default_value = "udp")]
     pub carrier: String,
     /// TLS SNI / certificate name (default: hostname from --server).
@@ -40,6 +41,10 @@ pub struct CarrierArgs {
 impl CarrierArgs {
     pub fn is_tls(&self) -> bool {
         self.carrier.eq_ignore_ascii_case("tls")
+    }
+
+    pub fn is_media(&self) -> bool {
+        self.carrier.eq_ignore_ascii_case("media")
     }
 }
 
@@ -92,7 +97,17 @@ async fn make_carrier(
                 format!("tls-ws (TLS 1.3 + WebSocket, SNI {sni}, path {ws_path})"),
             ))
         }
-        other => bail!("unknown carrier {other:?}; expected `udp` or `tls`"),
+        "media" => {
+            let carrier = atp_carriers::connect_media(server_addr)
+                .await
+                .with_context(|| format!("DTLS/SRTP connect to {server_addr} failed"))?;
+            let label = format!(
+                "dtls-srtp (DTLS 1.2 + {}, UDP media)",
+                carrier.profile_name()
+            );
+            Ok((Box::new(carrier), label))
+        }
+        other => bail!("unknown carrier {other:?}; expected `udp`, `tls` or `media`"),
     }
 }
 
@@ -463,8 +478,8 @@ pub async fn run_socks(
     listen: &str,
     verbose: bool,
 ) -> Result<()> {
-    if !opts.is_tls() {
-        bail!("`atp socks` currently requires `--carrier tls`");
+    if !(opts.is_tls() || opts.is_media()) {
+        bail!("`atp socks` requires `--carrier tls` or `--carrier media`");
     }
     let conn = connect(server_input, server_addr, opts, server_pub).await?;
     print_connected(&conn);

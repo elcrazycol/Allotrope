@@ -69,7 +69,8 @@ struct ServerArgs {
     /// Listen address (UDP or TCP depending on --carrier).
     #[arg(long, default_value = "127.0.0.1:4433")]
     bind: String,
-    /// Carrier: `udp` (M1 plain UDP PoC) or `tls` (TLS 1.3 + WebSocket + decoy site).
+    /// Carrier: `udp` (M1 plain UDP PoC), `tls` (TLS 1.3 + WebSocket + decoy
+    /// site) or `media` (DTLS 1.2 + SRTP over UDP, WebRTC-style).
     #[arg(long, default_value = "udp")]
     carrier: String,
     /// Hex-encoded 32-byte identity seed (from `atp keygen`). Random if omitted.
@@ -218,7 +219,8 @@ async fn main() -> Result<()> {
                         .ok_or_else(|| anyhow!("--key <key.pem> is required for --carrier tls"))?;
                     server::run_tls(&args.bind, seed, args.verbose, cert, key, args.ws_path).await
                 }
-                other => bail!("unknown --carrier {other:?}; expected `udp` or `tls`"),
+                "media" => server::run_media(&args.bind, seed, args.verbose).await,
+                other => bail!("unknown --carrier {other:?}; expected `udp`, `tls` or `media`"),
             }
         }
         Command::Ping(args) => {

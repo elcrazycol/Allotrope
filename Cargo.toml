@@ -24,6 +24,9 @@ rustls-pemfile = "2"
 tokio-rustls = "0.26"
 tokio-tungstenite = "0.30"
 webpki-roots = "1"
+webrtc-dtls = "0.12"
+webrtc-srtp = "0.17"
+util = { package = "webrtc-util", version = "0.11", default-features = false, features = ["conn"] }
 
 anyhow = "1"
 chacha20poly1305 = "0.10.1"

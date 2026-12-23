@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use atp_carriers::{
-    wrap, Carrier, TlsServerOptions, TlsWsListener, TlsWsServerStream, KIND_FRAME, KIND_OSH_INIT,
-    KIND_OSH_RESP,
+    wrap, Carrier, MediaListener, TlsServerOptions, TlsWsListener, TlsWsServerStream, KIND_FRAME,
+    KIND_OSH_INIT, KIND_OSH_RESP,
 };
 use atp_core::crypto::IdentityKey;
 use atp_core::osh::OshServer;
@@ -347,7 +347,57 @@ async fn handle_tls_connection(
     osh: Arc<Mutex<OshServer>>,
     verbose: bool,
 ) -> Result<()> {
-    let mut carrier: Box<dyn Carrier> = Box::new(ws);
+    handle_carrier_session(Box::new(ws), osh, verbose).await
+}
+
+/// Run the DTLS 1.2 + SRTP media carrier (UDP): WebRTC-like transport with
+/// STUN decoy responses and SRTP-protected RTP payloads.
+pub async fn run_media(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Result<()> {
+    let identity = load_or_generate_identity(seed);
+    let pubkey = identity.public_bytes();
+
+    let bind_addr: SocketAddr = tokio::net::lookup_host(bind)
+        .await
+        .with_context(|| format!("cannot resolve bind address {bind}"))?
+        .next()
+        .ok_or_else(|| anyhow!("no addresses resolved for {bind}"))?;
+
+    let mut listener = MediaListener::bind(bind_addr)
+        .await
+        .context("failed to start DTLS/SRTP media listener")?;
+
+    println!("pubkey={}", hex::encode(pubkey));
+    println!(
+        "listening on {} (DTLS 1.2 + SRTP media carrier; STUN decoy responder)",
+        listener.local_addr()
+    );
+    println!("press Ctrl-C to stop");
+
+    let osh = Arc::new(Mutex::new(OshServer::new(identity)));
+    while let Some(carrier) = listener.accept().await {
+        let osh = osh.clone();
+        if verbose {
+            println!("media peer {}: DTLS-SRTP established", carrier.peer());
+        }
+        tokio::spawn(async move {
+            if let Err(e) = handle_carrier_session(Box::new(carrier), osh, verbose).await {
+                if verbose {
+                    eprintln!("media session ended with error: {e:#}");
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Common server-side handling for any established carrier: OSH responder,
+/// then the multiplexed [`Node`] runtime (ping/pong, echo, proxy streams,
+/// bench fallback).
+async fn handle_carrier_session(
+    mut carrier: Box<dyn Carrier>,
+    osh: Arc<Mutex<OshServer>>,
+    verbose: bool,
+) -> Result<()> {
     let init = tokio::time::timeout(Duration::from_secs(10), carrier.recv())
         .await
         .map_err(|_| anyhow!("timed out waiting for OSH init"))?
@@ -371,7 +421,7 @@ async fn handle_tls_connection(
         .map_err(|e| anyhow!("failed to send OSH response: {e}"))?;
 
     if verbose {
-        println!("tls session {:08x}: OSH ok", established.session_id);
+        println!("session {:08x}: OSH ok", established.session_id);
     }
 
     let session = Session::from_established(&established);

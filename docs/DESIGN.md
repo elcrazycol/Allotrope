@@ -1,4 +1,4 @@
-# Allotrope (ATP/1) — дизайн-документ v0.3
+# Allotrope (ATP/1) — дизайн-документ v0.4
 
 > **Инженерное имя (зафиксировано):** **Allotrope** — «вещество, существующее в нескольких структурных формах» (аллотропия: углерод → алмаз / графит / графен). Историческое рабочее имя — UTBP (Unkillable Tunnel Bridging Protocol).
 > **Протокол:** **ATP/1** (Allotrope Transport Protocol, version 1). CLI: `atp`.
@@ -9,7 +9,7 @@
 > * **multi-hop в v1 не входит**;
 > * пул серверов и auto-select — этап M4 после рабочего одиночного узла и носителей (архитектура под них заложена, но v1 их не требует).
 
-**Статус:** дизайн-док v0.3 (декабрь 2026); **M0, M1 и M2 (PoC) реализованы** — см. `README.md`, `crates/`. Следующий этап — M3 (медиа-носитель DTLS-SRTP).
+**Статус:** дизайн-док v0.4 (декабрь 2026); **M0–M3 (PoC) реализованы** — см. `README.md`, `crates/`. Следующие этапы — M5 (TUN-клиенты) и M4 (пул/авто-выбор), плюс полировка медиа-профиля M3.
 **Область:** архитектура, протокол, криптография, маскировка, выбор пути, дорожная карта PoC.
 **Не область:** UI/UX, юридическая экспертиза.
 
@@ -615,6 +615,14 @@ UTBP/ (→ при переименовании: allotrope/)
 - Тесты: 49 unit/integration (38 core + 7 carriers + 4 proxy/SOCKS); e2e на loopback: TLS/WS bench 64 MiB ≈ 65 MiB/s, SOCKS5 2 MiB побайтово, внешний `example.com` 200, decoy-пробы 200/404/healthz, openssl подтверждает TLS 1.3.
 - Осознанно отложено в M2: HTTP/2-вариант носителя, браузерные ClientHello-отпечатки (сейчас rustls-отпечаток), ACME-автоматизация, SOCKS5 UDP ASSOCIATE/BIND, per-stream flow control, keepalive-очистка потоков, proxy над UDP-носителем, реальные DPI/ML-замеры.
 
+**Реализовано в M3 (PoC медиа-носителя DTLS-SRTP):**
+- `atp-carriers::media`: реальный DTLS 1.2 (`webrtc-dtls`) с `use_srtp`-профилями `SRTP_AEAD_AES_128_GCM` / `SRTP_AES128_CM_HMAC_SHA1_80`, self-signed сертификаты (как в WebRTC), экспорт ключей `EXTRACTOR-dtls_srtp` (RFC 5764) и SRTP-контексты (`webrtc-srtp`).
+- Конверт ATP `[kind][payload]` упаковывается в RTP (PT 111, timestamp +960 за пакет, случайные SSRC/seq/ts) и шифруется SRTP; на проводе — настоящий RTP/SRTP.
+- UDP-мультиплексор: STUN → decoy Binding Success Response (XOR-MAPPED-ADDRESS, RFC 5389), DTLS → per-peer handshake, RTP/SRTP → соответствующий SRTP-контекст; мусор дропается.
+- `atp-cli`: `--carrier media` для `server`, `ping`, `echo`, `bench`, `socks`; серверный обработчик сессий общий для TLS/WS и media (OSH → Node).
+- Тесты: 54 (38 core + 12 carriers + 4 proxy/SOCKS); e2e loopback: DTLS-SRTP handshake ~0.5–0.7 мс, ping p50 ~0.28 мс, bench 64 MiB ≈ 35 MiB/s (~292 Мбит/с), STUN-ответ валиден, SOCKS5 поверх media — 200 КиБ побайтово и `example.com` 200.
+- Осознанно отложено в M3: полный ICE (только STUN-ответ), RTCP, renegotiation, DTLS 1.3, проверка DTLS-сертификата клиентом (аутентификация через OSH Ed25519), медиа-шейпинг (padding/размеры/20-мс каденция/комфорт-шум), пейсинг, поддержка реальных браузерных WebRTC-пиров, реальные DPI/ML-замеры.
+
 ---
 
 ## 10. Отличия от аналогов
@@ -677,13 +685,13 @@ UTBP/ (→ при переименовании: allotrope/)
 | **M0. Спека** | Этот документ; выбрать имя (Allotrope), зафиксировать wire-формат ATP/1, OSH, дескриптор | Ревью и заморозка v0.1 |
 | **M1. Ядро** | `atp-core`: кадры, OSH (X25519+ML-KEM), AEAD, мультиплексор, FEC/ARQ, CC; простой UDP-носитель (без мимикрии) | Два процесса обмениваются трафиком; бенчмарки T1–T3; unit-тесты крипто |
 | **M2. TLS-носитель** | TLS 1.3 + WebSocket, decoy reverse proxy/сайт, dev-PKI `certgen` (плюс приём готовых ACME-PEM), SOCKS5-план и мультиплексированный node | ✅ PoC: браузер/curl ходит через SOCKS5; decoy-пробы 200/404; 49 тестов; e2e bench+proxy. Отложено: H2, браузерный ClientHello, авто-ACME, UDP ASSOCIATE |
-| **M3. Медиа-носитель** | DTLS-SRTP клиент/сервер, WebRTC-шаблоны, decoy-поведение, SRTP-обёртка кадров, пейсинг | T1–T3 для M; сравнение DTLS-отпечатков с Chrome; T8 |
+| **M3. Медиа-носитель** | DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка кадров, STUN decoy (Binding Success), UDP-мультиплексор, CLI `--carrier media` | ✅ PoC: ping/echo/bench/socks поверх DTLS-SRTP; STUN-проба валидна; 54 теста. Отложено: полный ICE/RTCP, медиа-шейпинг/пейсинг, DTLS 1.3, браузерные WebRTC-пиры |
 | **M4. Пул и выбор** | Дескриптор + подпись, карта сети, скоринг, детектор троттлинга, ATTACH/миграция, dual-path | T4/T5; клиент сам выбирает носитель в лабораторных сетях |
 | **M5. Клиенты** | TUN Windows (Wintun), macOS (utun), Android (VpnService); kill switch; split tunneling | Реальный полный VPN на трёх платформах; T9–T11 |
 | **M6. Расширение** | QUIC-носитель, CDN-носитель, game-носитель (эксперим.), survival-режим/Post | T9; каталог носителей работает из одного ядра |
 | **M7. Устойчивость** | Шейпинг/ML-оценка, ротация шаблонов, fuzzing, пентест протокола, замеры в реальных сетях РФ | Отчёт по T1–T11; план обновления покрытия |
 
-**Фактический статус (декабрь 2026):** M0 ✅, M1 ✅ (PoC), M2 ✅ (PoC TLS/WS + decoy + SOCKS5), M3 — следующий этап.
+**Фактический статус (декабрь 2026):** M0 ✅, M1 ✅ (PoC), M2 ✅ (PoC TLS/WS + decoy + SOCKS5), M3 ✅ (PoC DTLS-SRTP media + STUN decoy); следующие — M5 (TUN-клиенты), M4 (пул/авто-выбор), полировка M3.
 
 **MVP (self-hosted v1):** M1 + M2 + M5 (TLS-носитель + decoy, Windows/macOS/Android, один узел = ингресс + exit, без multi-hop и без обязательного пула). **Дифференциация:** M3 + M4 (медиа-носитель для игр, пул/миграция) → полиморфизм и auto-select. **Выживание:** M6.
 

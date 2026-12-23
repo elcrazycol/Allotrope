@@ -18,9 +18,12 @@ use tokio::net::UdpSocket;
 
 pub mod certgen;
 pub mod decoy;
+pub mod media;
+pub mod stun;
 pub mod tls_ws;
 
 pub use certgen::{generate_dev_certs, write_dev_certs, DevCerts};
+pub use media::{connect_media, MediaCarrier, MediaListener};
 pub use tls_ws::{
     connect_tls_ws, TlsClientOptions, TlsServerOptions, TlsWsClientStream, TlsWsListener,
     TlsWsServerStream, DEFAULT_WS_PATH,
