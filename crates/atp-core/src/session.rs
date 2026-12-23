@@ -39,11 +39,18 @@ struct FecBlock {
     delivered: Vec<bool>,
 }
 
+/// Bit 0 of the frame flags carries the key-update phase.
+pub const KEY_PHASE_BIT: u8 = 0x01;
+
 /// An established ATP session (one per OSH handshake).
 pub struct Session {
     session_id: u32,
     send_key: AeadKey,
     recv_key: AeadKey,
+    /// Previous receive key, kept to accept late frames from the old epoch.
+    prev_recv_key: Option<AeadKey>,
+    send_phase: u8,
+    recv_phase: u8,
     tx_pn: u64,
     rx_replay: ReplayWindow,
     fec_blocks: HashMap<u32, FecBlock>,
@@ -59,6 +66,9 @@ impl Session {
             session_id: est.session_id,
             send_key: est.send_key.clone(),
             recv_key: est.recv_key.clone(),
+            prev_recv_key: None,
+            send_phase: 0,
+            recv_phase: 0,
             tx_pn: 0,
             rx_replay: ReplayWindow::new(),
             fec_blocks: HashMap::new(),
@@ -73,6 +83,27 @@ impl Session {
 
     pub fn next_tx_pn(&self) -> u64 {
         self.tx_pn
+    }
+
+    /// Current outbound key epoch (0 or 1).
+    pub fn send_phase(&self) -> u8 {
+        self.send_phase
+    }
+
+    /// Current inbound key epoch (0 or 1).
+    pub fn recv_phase(&self) -> u8 {
+        self.recv_phase
+    }
+
+    /// Rotate the outbound key and return a KEY_UPDATE frame sealed with the
+    /// new key. Subsequent frames use the new key/phase. The peer switches its
+    /// receive key when it first successfully opens a frame with the new phase
+    /// (the KEY_UPDATE frame or any later frame if it was reordered/lost).
+    pub fn initiate_key_update(&mut self) -> Result<Vec<u8>> {
+        let new_phase = self.send_phase ^ 1;
+        self.send_key = self.send_key.derive_update(new_phase);
+        self.send_phase = new_phase;
+        self.seal_plain(FrameType::KeyUpdate, 0, None, &[])
     }
 
     // -- sealing -----------------------------------------------------------
@@ -98,6 +129,7 @@ impl Session {
         if body_len > u16::MAX as usize {
             return Err(Error::Protocol("frame too large"));
         }
+        let flags = (flags & !KEY_PHASE_BIT) | (self.send_phase & KEY_PHASE_BIT);
         let mut frame = Frame {
             ftype,
             flags,
@@ -215,7 +247,10 @@ impl Session {
 
     // -- opening -----------------------------------------------------------
 
-    fn decrypt_outer(&mut self, frame: &Frame) -> Result<Vec<u8>> {
+    /// Decrypt a frame using the receive key chain, switching epochs on the
+    /// first valid frame with the new key phase. Late frames from the previous
+    /// epoch are accepted via `prev_recv_key`.
+    fn decrypt_frame(&mut self, frame: &Frame) -> Result<Vec<u8>> {
         if frame.session_id != self.session_id {
             return Err(Error::Protocol("unknown session id"));
         }
@@ -224,21 +259,45 @@ impl Session {
         }
         let aad = frame.header_bytes()?;
         let nonce = nonce_for(frame.pn);
-        let pt = self.recv_key.open(&nonce, &aad, &frame.body)?;
+        let phase = frame.flags & KEY_PHASE_BIT;
+        let plaintext = if phase == self.recv_phase {
+            self.recv_key.open(&nonce, &aad, &frame.body)?
+        } else {
+            // Either a late frame from the previous epoch or the first frame of
+            // the next epoch. Try the previous key first, then derive the next.
+            let mut opened = None;
+            if let Some(prev) = &self.prev_recv_key {
+                if let Ok(pt) = prev.open(&nonce, &aad, &frame.body) {
+                    opened = Some(pt);
+                }
+            }
+            match opened {
+                Some(pt) => pt,
+                None => {
+                    let next_key = self.recv_key.derive_update(phase);
+                    let pt = next_key.open(&nonce, &aad, &frame.body)?;
+                    let old = std::mem::replace(&mut self.recv_key, next_key);
+                    self.prev_recv_key = Some(old);
+                    self.recv_phase = phase;
+                    pt
+                }
+            }
+        };
         if !self.rx_replay.accept(frame.pn) {
             return Err(Error::Replay);
         }
-        Ok(pt)
+        Ok(plaintext)
     }
 
     /// Open one wire frame. Returns zero or more decrypted events (FEC recovery
-    /// may yield additional datagrams).
+    /// may yield additional datagrams). KEY_UPDATE frames update the receive
+    /// key epoch and produce no application event.
     pub fn open_frame(&mut self, bytes: &[u8]) -> Result<Vec<Inbound>> {
         let frame = Frame::decode(bytes)?;
         match frame.ftype {
             FrameType::FecData | FrameType::FecParity => self.open_fec_shard(&frame, bytes),
             FrameType::DataDgram => {
-                let pt = self.decrypt_outer(&frame)?;
+                let pt = self.decrypt_frame(&frame)?;
                 if pt.len() < 4 {
                     return Err(Error::Malformed("datagram payload too short"));
                 }
@@ -248,11 +307,15 @@ impl Session {
                     payload: pt[4..].to_vec(),
                 }])
             }
-            FrameType::DataStream => Ok(vec![Inbound::Stream(self.decrypt_outer(&frame)?)]),
-            FrameType::Ack => Ok(vec![Inbound::Ack(self.decrypt_outer(&frame)?)]),
-            FrameType::Ping => Ok(vec![Inbound::Ping(self.decrypt_outer(&frame)?)]),
-            FrameType::Pong => Ok(vec![Inbound::Pong(self.decrypt_outer(&frame)?)]),
-            FrameType::Ctrl => Ok(vec![Inbound::Control(self.decrypt_outer(&frame)?)]),
+            FrameType::DataStream => Ok(vec![Inbound::Stream(self.decrypt_frame(&frame)?)]),
+            FrameType::Ack => Ok(vec![Inbound::Ack(self.decrypt_frame(&frame)?)]),
+            FrameType::Ping => Ok(vec![Inbound::Ping(self.decrypt_frame(&frame)?)]),
+            FrameType::Pong => Ok(vec![Inbound::Pong(self.decrypt_frame(&frame)?)]),
+            FrameType::Ctrl => Ok(vec![Inbound::Control(self.decrypt_frame(&frame)?)]),
+            FrameType::KeyUpdate => {
+                let _ = self.decrypt_frame(&frame)?;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -282,7 +345,7 @@ impl Session {
             _ => {}
         }
 
-        let pt = self.decrypt_outer(frame)?;
+        let pt = self.decrypt_frame(frame)?;
 
         if !self.fec_blocks.contains_key(&ext.block_id) {
             if self.fec_blocks.len() >= MAX_FEC_BLOCKS {
@@ -402,17 +465,10 @@ impl Session {
             if frame.ftype != FrameType::FecData || frame.session_id != self.session_id {
                 continue;
             }
-            if !self.rx_replay.check(frame.pn) {
-                continue;
-            }
-            let aad = frame.header_bytes()?;
-            let pt = match self.recv_key.open(&nonce_for(frame.pn), &aad, &frame.body) {
+            let pt = match self.decrypt_frame(&frame) {
                 Ok(pt) => pt,
                 Err(_) => continue,
             };
-            if !self.rx_replay.accept(frame.pn) {
-                continue;
-            }
             if pt.len() < 4 {
                 continue;
             }
@@ -639,5 +695,63 @@ mod tests {
         let mut expected = dgs;
         expected.sort();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn key_update_rotates_keys_and_accepts_late_old_phase_frames() {
+        let (mut client, mut server, _) = sessions();
+
+        // Sealed under phase 0 but delivered after the peer switched to phase 1.
+        let late_old = client.seal_datagram(7, b"old phase late").unwrap();
+
+        let ku = client.initiate_key_update().unwrap();
+        assert_eq!(client.send_phase(), 1);
+        assert!(server.open_frame(&ku).unwrap().is_empty());
+        assert_eq!(server.recv_phase(), 1);
+
+        let new_frame = client.seal_datagram(7, b"new phase").unwrap();
+        assert_eq!(
+            server.open_frame(&new_frame).unwrap(),
+            vec![Inbound::Datagram {
+                flow_id: 7,
+                payload: b"new phase".to_vec()
+            }]
+        );
+
+        // Late frame from the previous epoch is accepted exactly once.
+        assert_eq!(
+            server.open_frame(&late_old).unwrap(),
+            vec![Inbound::Datagram {
+                flow_id: 7,
+                payload: b"old phase late".to_vec()
+            }]
+        );
+        assert!(matches!(server.open_frame(&late_old), Err(Error::Replay)));
+
+        // Reverse direction key update.
+        let ku2 = server.initiate_key_update().unwrap();
+        assert!(client.open_frame(&ku2).unwrap().is_empty());
+        assert_eq!(client.recv_phase(), 1);
+        let down = server.seal_datagram(9, b"server new").unwrap();
+        assert_eq!(
+            client.open_frame(&down).unwrap(),
+            vec![Inbound::Datagram {
+                flow_id: 9,
+                payload: b"server new".to_vec()
+            }]
+        );
+
+        // A second rotation flips the phase bit back to 0.
+        let ku3 = client.initiate_key_update().unwrap();
+        assert!(server.open_frame(&ku3).unwrap().is_empty());
+        assert_eq!(server.recv_phase(), 0);
+        let p3 = client.seal_datagram(1, b"phase0 again").unwrap();
+        assert_eq!(
+            server.open_frame(&p3).unwrap(),
+            vec![Inbound::Datagram {
+                flow_id: 1,
+                payload: b"phase0 again".to_vec()
+            }]
+        );
     }
 }

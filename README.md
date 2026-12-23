@@ -14,7 +14,7 @@
 
 | Этап | Статус |
 |---|---|
-| **M0** Дизайн | ✅ `docs/DESIGN.md` v0.7 |
+| **M0** Дизайн | ✅ `docs/DESIGN.md` v0.8 |
 | **M1** Ядро + plain UDP PoC | ✅ OSH (X25519+ML-KEM-768), AEAD-кадры, anti-replay, RS-FEC, надёжные потоки (ACK/SACK, ARQ, NewReno), CLI `ping`/`echo`/`bench` |
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
 | **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
@@ -83,10 +83,22 @@
 - **SACK-based fast recovery:** sender отслеживает `sack_high` и `recovery_high`; если после дыры SACK'нут достаточный объём данных (≥ max(3×MSS, 3×DEFAULT_MSS)), потерянный сегмент ретранслируется сразу, без ожидания RTO; cwnd режется один раз на эпизод, выход из recovery по кумулятивному ACK. Тест: потеря сегмента 0 восстанавливается за < 100 мс виртуального времени (RTO min = 200 мс).
 - **Pacing:** token bucket со скоростью `cwnd / srtt` и burst до 4×MSS (включается после первого RTT-замера); на loopback пропускная способность не страдает, на реальном RTT отправка сглаживается.
 - **Keepalive:** `Node` шлёт зашифрованный PING после 15 с исходящей тишины (настраивается `NodeConfig::with_keepalive_ms`, `0` — выкл.); сервер отвечает PONG; NAT-маппинги и liveness поддерживаются без прикладного трафика.
-- **Тесты:** 66 (41 core + 14 carriers + 11 CLI); новые: `flow_control_respects_peer_window`, `sack_fast_retransmit_beats_rto`, `pacing_smooths_bursts_after_rtt_sample`, keepalive участвует в L3/FEC in-memory тесте.
-- **E2E после изменений:** TLS/WS bench 64 МиБ ≈ 52.7 MiB/s (442 Мбит/с); media bench 64 МиБ ≈ 38.3 MiB/s (322 Мбит/с); media+`voice` 16 МиБ ≈ 38.0 MiB/s; SOCKS5 через TLS — 200 КиБ побайтово идентично.
+- **Тесты:** 72 (45 core + 14 carriers + 13 CLI); новые: `flow_control_respects_peer_window`, `sack_fast_retransmit_beats_rto`, `pacing_smooths_bursts_after_rtt_sample`, keepalive участвует в L3/FEC in-memory тесте.
 
-Осталось из «идеала»: 0-RTT resumption/тикеты и KEY_UPDATE для долгих сессий, адаптивный FEC/dup по потерям, reconnect/migration между носителями (M4), 20-мс каденция/комфорт-шум, IPv6 и реальные DPI-замеры.
+### 0-RTT resumption, KEY_UPDATE и reconnect/ATTACH
+
+Сделано:
+- **Session tickets:** сервер выдаёт зашифрованный AEAD-тикет (57 Б: версия + nonce + `ticket_id/session_id/issued_at/expires_at` + тег), ключ тикета выводится из seed'а Ed25519-идентичности (переживает рестарт сервера с тем же `--seed`). Тикет едет хвостом `OshResp` (`[len u16][ticket]`), срок жизни 24 ч (настраивается в тестах), одноразовый (replay-кэш на сервере).
+- **0-RTT resume в ядре:** `OshResumeClient::start(ticket, session_id, exporter)` сразу выводит ключи из `(ticket, client_random)`; `established_0rtt()` позволяет слать early data до ответа сервера. `OshServer::resume` валидирует тикет/срок/одноразовость, выводит те же ключи, отвечает confirm-тегом (HMAC-подобный SHA-256 от secret+hello+server_random) и свежим тикетом. Отдельные сообщения `KIND_OSH_RESUME=4`, `KIND_OSH_RESUME_ACK=5`, `KIND_OSH_RESUME_FAIL=6`. Тесты: ранние данные до ack, ротация тикета, replay/expiry/tamper.
+- **KEY_UPDATE:** новый тип кадра `KeyUpdate=9`; бит 0 `flags` — key phase. `Session::initiate_key_update()` переключает phase, выводит следующий directional-ключ через HKDF-цепочку и шлёт KeyUpdate; приёмник переключает epoch на первом валидном кадре с новым phase (или на самом KeyUpdate), хранит `prev_recv_key` и принимает опоздавшие кадры старой эпохи. `Node` ротирует ключи автоматически раз в час (`NodeConfig::with_rekey_secs`).
+- **Reconnect / migration (ATTACH):**
+  - `Node` теперь хранит `Option<Box<dyn Carrier>>`, умеет переживать потерю носителя (событие `NodeEvent::CarrierLost`), держать состояние streams/L3 в grace-окне 60 с и принимать `NodeCmd::ReplaceTransport { carrier, session }` — подмена транспорта и resumed-сессии без потери потоков/IP-маршрутов. L3-пакеты, пришедшие во время обрыва, буферизуются (до 64) и досылаются после ATTACH; для UDP-носителей liveness-таймаут (4×keepalive) объявляет carrier потерянным.
+  - Сервер держит in-memory `NodeRegistry` по `session_id`; новое TLS/WS или DTLS/SRTP-соединение с валидным resume-тикетом ATTACHится к живому `Node` (state continuity), а при отсутствии узла (рестарт сервера) создаёт новый `Node` с теми же resumed-ключами.
+  - Клиент: `socks` и `tun` запускают reconnect-supervisor — при `CarrierLost` переподключают носитель, делают ticket-resume (fallback на полный handshake, если тикет отклонён), с экспоненциальным backoff 200 мс…5 с и `ReplaceTransport` в живой `Node`.
+  - Тесты: `replace_transport_restores_connectivity_and_flushes_offline_l3`, `proxy_stream_survives_transport_replacement` (активный TCP-прокси-поток продолжает работать после смены транспорта и сессии).
+- **E2E reconnect:** SOCKS через TLS/WS → сервер убит → перезапущен с тем же seed → клиент сам переподключился: `resumed session 766ed65e ... in 0.15 ms`, session_id сохранён, новый запрос через SOCKS — HTTP 200.
+
+Что осталось из «идеала»: адаптивный FEC/dup по потерям, 20-мс каденция/комфорт-шум медиа-профиля, IPv6/dual-stack и авто-DNS, CLI-интеграция 0-RTT early data (сейчас early data есть в ядре, а reconnect в CLI ждёт resume-ack перед ATTACH), миграция по инициативе клиента без потери носителя (сейчас триггер — потеря/таймаут), персистентность replay-кэша тикетов между рестартами, реальные DPI/ML-замеры.
 
 ## Быстрый старт
 
@@ -184,7 +196,7 @@ $BIN bench --server 127.0.0.1:4433 --pubkey "$PUB" --size-mb 64
 
 ## Результаты проверки (локально, Apple Silicon arm64, release)
 
-- `cargo test --workspace`: **66 тестов** (41 core + 14 carriers + 11 CLI: proxy/SOCKS, tun, L3 Node, FEC, shaping, flow control, fast recovery, pacing), все зелёные; `cargo clippy` без замечаний.
+- `cargo test --workspace`: **72 теста** (45 core + 14 carriers + 13 CLI: proxy/SOCKS, tun, L3 Node, FEC, shaping, flow control, fast recovery, pacing, tickets/resume, KEY_UPDATE, reconnect/ATTACH), все зелёные; `cargo clippy` без замечаний.
 - **TLS/WS:** `openssl s_client` подтверждает `TLSv1.3`, `TLS_AES_256_GCM_SHA384`, `Verify return code: 0`; curl по HTTPS получает decoy-дашборд (200), `/admin` → 404, `/api/events` без Upgrade → 404, JS ссылается на `/api/events`.
 - **Ping/echo поверх TLS/WS:** OSH handshake ~0.4–0.7 мс (loopback), echo ~0.37 мс, ping p50 ~0.3–1.8 мс (loopback, с шумом планировщика).
 - **Bench поверх TLS/WS:** 16 МиБ ≈ 58 МиБ/с (~485 Мбит/с), 64 МиБ ≈ 65.5 МиБ/с (~550 Мбит/с) — практически как plain UDP (ядро и WS-обвязка не стали узким местом на loopback).
@@ -206,11 +218,11 @@ crates/
                   #   proxy_proto.rs — SOCKS5 и control-кодеки
                   #   tun.rs — utun (macOS), /dev/net/tun (Linux), маршруты, ExitL3
 docs/
-  DESIGN.md       # дизайн-док v0.7
+  DESIGN.md       # дизайн-док v0.8
 ```
 
 ## Дальше
 
-- **Полировка (следующее):** 0-RTT resumption/тикеты и KEY_UPDATE, адаптивный FEC/dup по потерям, 20-мс каденция и комфорт-шум медиа-профиля, IPv6/dual-stack, авто-DNS.
+- **Полировка (следующее):** адаптивный FEC/dup по потерям, 20-мс каденция и комфорт-шум медиа-профиля, IPv6/dual-stack, авто-DNS, CLI-интеграция 0-RTT early data, персистентный anti-replay тикетов.
 - **M5b:** Windows Wintun и Android `VpnService` (когда дойдут руки) + kill switch, авто-очистка маршрутов.
-- **M4:** пул серверов, карта сети, auto-select, ATTACH/миграция и dual-path.
+- **M4:** пул серверов, карта сети, auto-select, dual-path/multi-carrier migration.

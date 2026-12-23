@@ -14,19 +14,23 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use atp_carriers::{
     wrap, Carrier, MediaListener, MediaShaping, TlsServerOptions, TlsWsListener, TlsWsServerStream,
-    KIND_FRAME, KIND_OSH_INIT, KIND_OSH_RESP,
+    KIND_FRAME, KIND_OSH_INIT, KIND_OSH_RESP, KIND_OSH_RESUME, KIND_OSH_RESUME_ACK,
+    KIND_OSH_RESUME_FAIL,
 };
 use atp_core::crypto::IdentityKey;
-use atp_core::osh::OshServer;
+use atp_core::osh::{resume_fail_payload, OshServer};
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_stream_payload, StreamReceiver};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 
-use crate::node::{Node, NodeConfig, NodeRole};
+use crate::node::{Node, NodeConfig, NodeHandle, NodeRole};
 use crate::tun::ExitL3;
 
 const RECV_BUF: usize = 65536;
+
+/// Live server-side nodes keyed by ATP session id (for resumption/ATTACH).
+type NodeRegistry = Arc<Mutex<HashMap<u32, NodeHandle>>>;
 
 struct UploadTracker {
     stream_id: u32,
@@ -285,9 +289,9 @@ fn load_or_generate_identity(seed: Option<[u8; 32]>) -> IdentityKey {
 
 /// Run the M2 TLS 1.3 + WebSocket carrier with a decoy website.
 ///
-/// Every accepted WebSocket connection is a separate ATP session. The server
-/// supports SOCKS5 proxy streams, ping/pong, datagram echo and reliable upload
-/// benchmarks through the shared [`Node`] runtime.
+/// Every accepted WebSocket connection is a separate ATP session. A resumed
+/// connection (valid session ticket) is ATTACHed to the existing server-side
+/// Node, keeping proxy streams and L3 state alive across carrier loss.
 pub async fn run_tls(
     bind: &str,
     seed: Option<[u8; 32]>,
@@ -331,11 +335,13 @@ pub async fn run_tls(
     println!("press Ctrl-C to stop");
 
     let osh = Arc::new(Mutex::new(OshServer::new(identity)));
+    let nodes: NodeRegistry = Arc::new(Mutex::new(HashMap::new()));
     while let Some(ws) = listener.accept().await {
         let osh = osh.clone();
         let exit_l3 = exit_l3.clone();
+        let nodes = nodes.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_tls_connection(ws, osh, verbose, exit_l3).await {
+            if let Err(e) = handle_tls_connection(ws, osh, verbose, exit_l3, nodes).await {
                 if verbose {
                     eprintln!("tls session ended with error: {e:#}");
                 }
@@ -350,8 +356,9 @@ async fn handle_tls_connection(
     osh: Arc<Mutex<OshServer>>,
     verbose: bool,
     exit_l3: Option<Arc<ExitL3>>,
+    nodes: NodeRegistry,
 ) -> Result<()> {
-    handle_carrier_session(Box::new(ws), osh, verbose, exit_l3).await
+    handle_carrier_session(Box::new(ws), osh, verbose, exit_l3, nodes).await
 }
 
 /// Run the DTLS 1.2 + SRTP media carrier (UDP): WebRTC-like transport with
@@ -385,14 +392,18 @@ pub async fn run_media(
     println!("press Ctrl-C to stop");
 
     let osh = Arc::new(Mutex::new(OshServer::new(identity)));
+    let nodes: NodeRegistry = Arc::new(Mutex::new(HashMap::new()));
     while let Some(carrier) = listener.accept().await {
         let osh = osh.clone();
         let exit_l3 = exit_l3.clone();
+        let nodes = nodes.clone();
         if verbose {
             println!("media peer {}: DTLS-SRTP established", carrier.peer());
         }
         tokio::spawn(async move {
-            if let Err(e) = handle_carrier_session(Box::new(carrier), osh, verbose, exit_l3).await {
+            if let Err(e) =
+                handle_carrier_session(Box::new(carrier), osh, verbose, exit_l3, nodes).await
+            {
                 if verbose {
                     eprintln!("media session ended with error: {e:#}");
                 }
@@ -402,42 +413,104 @@ pub async fn run_media(
     Ok(())
 }
 
-/// Common server-side handling for any established carrier: OSH responder,
-/// then the multiplexed [`Node`] runtime (ping/pong, echo, proxy streams,
-/// bench fallback, optional L3/TUN forwarding).
+/// Common server-side handling for any established carrier: full OSH
+/// handshake or ticket-based resumption (ATTACH to an existing Node), then
+/// the multiplexed [`Node`] runtime (ping/pong, echo, proxy streams, bench
+/// fallback, optional L3/TUN forwarding).
 async fn handle_carrier_session(
     mut carrier: Box<dyn Carrier>,
     osh: Arc<Mutex<OshServer>>,
     verbose: bool,
     exit_l3: Option<Arc<ExitL3>>,
+    nodes: NodeRegistry,
 ) -> Result<()> {
-    let init = tokio::time::timeout(Duration::from_secs(10), carrier.recv())
+    let first = tokio::time::timeout(Duration::from_secs(10), carrier.recv())
         .await
-        .map_err(|_| anyhow!("timed out waiting for OSH init"))?
+        .map_err(|_| anyhow!("timed out waiting for OSH message"))?
         .map_err(|e| anyhow!("carrier recv failed: {e}"))?;
-    let Some((kind, payload)) = init else {
-        bail!("carrier closed before OSH init");
+    let Some((kind, payload)) = first else {
+        bail!("carrier closed before OSH message");
     };
-    if kind != KIND_OSH_INIT {
-        bail!("expected OSH init envelope (kind {KIND_OSH_INIT}), got kind {kind}");
+
+    match kind {
+        KIND_OSH_INIT => {
+            let (resp, established) = {
+                let mut guard = osh.lock().await;
+                guard
+                    .respond(&payload, b"")
+                    .map_err(|e| anyhow!("OSH error: {e}"))?
+            };
+            carrier
+                .send(KIND_OSH_RESP, &resp)
+                .await
+                .map_err(|e| anyhow!("failed to send OSH response: {e}"))?;
+            if verbose {
+                println!("session {:08x}: OSH ok (full)", established.session_id);
+            }
+            let session = Session::from_established(&established);
+            spawn_server_node(carrier, session, verbose, exit_l3, nodes).await;
+        }
+        KIND_OSH_RESUME => {
+            let resumed = {
+                let mut guard = osh.lock().await;
+                guard.resume(&payload, b"")
+            };
+            match resumed {
+                Ok((ack, established)) => {
+                    carrier
+                        .send(KIND_OSH_RESUME_ACK, &ack)
+                        .await
+                        .map_err(|e| anyhow!("failed to send OSH resume ack: {e}"))?;
+                    let sid = established.session_id;
+                    if verbose {
+                        println!("session {sid:08x}: OSH resumed");
+                    }
+                    let session = Session::from_established(&established);
+                    let existing = {
+                        let guard = nodes.lock().await;
+                        guard.get(&sid).cloned()
+                    };
+                    let (carrier, session) = match existing {
+                        Some(handle) => match handle.replace_transport(carrier, session).await {
+                            Ok(()) => {
+                                if verbose {
+                                    println!("session {sid:08x}: carrier ATTACHed to live node");
+                                }
+                                return Ok(());
+                            }
+                            Err(values) => {
+                                let (carrier, session) = *values;
+                                (carrier, session)
+                            }
+                        },
+                        None => (carrier, session),
+                    };
+                    // No live node for this session (e.g. server restart):
+                    // create a fresh node with the resumed keys.
+                    spawn_server_node(carrier, session, verbose, exit_l3, nodes).await;
+                }
+                Err(e) => {
+                    if verbose {
+                        println!("OSH resume rejected: {e}");
+                    }
+                    let fail = resume_fail_payload(&payload);
+                    let _ = carrier.send(KIND_OSH_RESUME_FAIL, &fail).await;
+                }
+            }
+        }
+        other => bail!("expected OSH init/resume envelope, got kind {other}"),
     }
+    Ok(())
+}
 
-    let (resp, established) = {
-        let mut guard = osh.lock().await;
-        guard
-            .respond(&payload, b"")
-            .map_err(|e| anyhow!("OSH error: {e}"))?
-    };
-    carrier
-        .send(KIND_OSH_RESP, &resp)
-        .await
-        .map_err(|e| anyhow!("failed to send OSH response: {e}"))?;
-
-    if verbose {
-        println!("session {:08x}: OSH ok", established.session_id);
-    }
-
-    let session = Session::from_established(&established);
+async fn spawn_server_node(
+    carrier: Box<dyn Carrier>,
+    session: Session,
+    verbose: bool,
+    exit_l3: Option<Arc<ExitL3>>,
+    nodes: NodeRegistry,
+) {
+    let sid = session.session_id();
     let (config, l3_rx) = if let Some(exit) = &exit_l3 {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         (
@@ -451,7 +524,15 @@ async fn handle_carrier_session(
     if let (Some(exit), Some(rx)) = (&exit_l3, l3_rx) {
         exit.attach_session(handle.clone(), rx);
     }
-    let _ = task.await;
-    drop(handle);
-    Ok(())
+    let cleanup_handle = handle.clone();
+    nodes.lock().await.insert(sid, handle);
+    tokio::spawn(async move {
+        let _ = task.await;
+        let mut guard = nodes.lock().await;
+        if let Some(existing) = guard.get(&sid) {
+            if existing.same_channel(&cleanup_handle) {
+                guard.remove(&sid);
+            }
+        }
+    });
 }

@@ -1,4 +1,4 @@
-# Allotrope (ATP/1) — дизайн-документ v0.7
+# Allotrope (ATP/1) — дизайн-документ v0.8
 
 > **Инженерное имя (зафиксировано):** **Allotrope** — «вещество, существующее в нескольких структурных формах» (аллотропия: углерод → алмаз / графит / графен). Историческое рабочее имя — UTBP (Unkillable Tunnel Bridging Protocol).
 > **Протокол:** **ATP/1** (Allotrope Transport Protocol, version 1). CLI: `atp`.
@@ -9,7 +9,7 @@
 > * **multi-hop в v1 не входит**;
 > * пул серверов и auto-select — этап M4 после рабочего одиночного узла и носителей (архитектура под них заложена, но v1 их не требует).
 
-**Статус:** дизайн-док v0.7 (декабрь 2026); **M0–M3 (PoC) + полировка M3/M5 и ядра реализованы; M5 — частично** (L3 + FEC + TUN macOS/Linux). Следующие шаги — оставшаяся полировка (0-RTT/KEY_UPDATE, адаптивный FEC, каденция/шум, IPv6/авто-DNS), M4 (пул/авто-выбор); Windows/Android — по мере необходимости.
+**Статус:** дизайн-док v0.8 (декабрь 2026); **M0–M3 (PoC) + полировка M3/M5 и ядра, 0-RTT resumption/тикеты, KEY_UPDATE, reconnect/ATTACH реализованы; M5 — частично** (L3 + FEC + TUN macOS/Linux). Следующие шаги — адаптивный FEC/dup, 20-мс каденция/шум, IPv6/авто-DNS, CLI early data, M4 (пул/авто-выбор); Windows/Android — по мере необходимости.
 **Область:** архитектура, протокол, криптография, маскировка, выбор пути, дорожная карта PoC.
 **Не область:** UI/UX, юридическая экспертиза.
 
@@ -621,7 +621,7 @@ UTBP/ (→ при переименовании: allotrope/)
 - UDP-мультиплексор: STUN → decoy Binding Success Response (XOR-MAPPED-ADDRESS, RFC 5389), DTLS → per-peer handshake, RTP/SRTP → соответствующий SRTP-контекст; мусор дропается.
 - `atp-cli`: `--carrier media` для `server`, `ping`, `echo`, `bench`, `socks`; серверный обработчик сессий общий для TLS/WS и media (OSH → Node).
 - **Полировка (шейпинг):** `--media-profile plain|voice|video` — интерактивные кадры (DataDgram/FEC/Ping/Pong/Ctrl) дополняются RTP header extension (RFC 5285, `0xBEDE`, X-бит) до 140–220 Б (`voice`) или 900–1200 Б (`video`); расширение шифруется/аутентифицируется SRTP и снимается на приёмнике; `DATA_STREAM`/ACK не паддятся.
-- Тесты: 66 (41 core + 14 carriers + 11 CLI); e2e loopback: DTLS-SRTP handshake ~0.5–0.7 мс, ping p50 ~0.28 мс, bench 64 MiB ≈ 38 MiB/s (~322 Мбит/с), bench 16 MiB с `voice` ≈ 38 MiB/s, STUN-ответ валиден, SOCKS5 поверх media — 200 КиБ побайтово и `example.com` 200, echo/ping с shaping работают.
+- Тесты: 72 (45 core + 14 carriers + 13 CLI); e2e loopback: DTLS-SRTP handshake ~0.5–0.7 мс, ping p50 ~0.28 мс, bench 64 MiB ≈ 38 MiB/s (~322 Мбит/с), bench 16 MiB с `voice` ≈ 38 MiB/s, STUN-ответ валиден, SOCKS5 поверх media — 200 КиБ побайтово и `example.com` 200, echo/ping с shaping работают.
 - Осознанно отложено в M3: полный ICE (только STUN-ответ), RTCP, renegotiation, DTLS 1.3, проверка DTLS-сертификата клиентом (аутентификация через OSH Ed25519), 20-мс каденция/комфорт-шум/пейсинг, адаптивный shaping, поддержка реальных браузерных WebRTC-пиров, реальные DPI/ML-замеры.
 
 **Реализовано в M5 (частично: L3/TUN):**
@@ -629,7 +629,7 @@ UTBP/ (→ при переименовании: allotrope/)
 - `atp tun` (клиент, root): macOS `utun` через `SYSPROTO_CONTROL` (AF-заголовок 4 байта), Linux `/dev/net/tun` (`IFF_TUN|IFF_NO_PI`); настройка ifconfig/route (macOS) или ip (Linux); маршруты по умолчанию `0.0.0.0/1,128.0.0.0/1`, опции `--routes`, `--no-config`; best-effort bypass-маршрут для сервера.
 - Exit-узел: `atp server --tun-address ... --tun-peer ... --tun-netmask ... --tun-mtu ...` (только tls/media) создаёт TUN и `ExitL3`-хаб: пакеты клиента пишутся в TUN, ответы из TUN маршрутизируются в сессию по изученному source IP клиента; proxy/ping/bench работают параллельно.
 - **Полировка (FEC L3):** `--l3-fec K+R[@flush_ms]` (по умолчанию `4+1`, `flush_ms=2`; `none` — выкл.) на `atp tun` и exit-сервере: `Node` батчит исходящие IP-пакеты в блоки K, шлёт R паритетных шардов (`seal_fec_block`), неполный блок сбрасывается по таймеру/тику (одиночный пакет дублируется r=1), приёмник восстанавливает потерянные шарды Reed-Solomon. In-memory тест с потерей первого шарда блока 3+1 подтверждает доставку.
-- Тесты: 66 (41 core + 14 carriers + 11 CLI: 4 proxy/SOCKS + 4 tun + 2 Node/L3 + 1 parse FEC); `atp tun`/`--tun-address` без root дают понятный `EPERM`.
+- Тесты: 72 (45 core + 14 carriers + 13 CLI: 4 proxy/SOCKS + 4 tun + 5 Node/L3 + 1 parse FEC); `atp tun`/`--tun-address` без root дают понятный `EPERM`.
 - Осознанно отложено: Windows Wintun и Android VpnService (M5b), IPv6/dual-stack, авто-настройка DNS, авто-удаление маршрутов, авто-NAT/forwarding на exit-хосте, адаптивный FEC/dup для критичных пакетов, реальный прогон TUN под root.
 
 **Полировка ядра (надёжность и производительность):**
@@ -637,8 +637,17 @@ UTBP/ (→ при переименовании: allotrope/)
 - **SACK-based fast recovery:** sender отслеживает `sack_high`/`recovery_high`; при ≥ max(3×MSS, 3×DEFAULT_MSS) SACK'нутых байт за дырой earliest-сегмент ретранслируется немедленно, `cwnd` режется один раз на эпизод, выход из recovery по кумулятивному ACK; duplicate-ACK fallback сохранён. Тест `sack_fast_retransmit_beats_rto`: потеря сегмента 0 лечится < 100 мс виртуального времени (RTO min 200 мс).
 - **Pacing:** token bucket со скоростью `cwnd/srtt`, burst ≤ 4×MSS, включается после первого RTT-замера (`pacing_smooths_bursts_after_rtt_sample`); retransmit'ы идут вне токенов.
 - **Keepalive:** `Node` отправляет зашифрованный PING после 15 с исходящей тишины (`keepalive_ms`, `0` — выкл.); ответ PONG обрабатывается существующим путём; NAT-маппинги поддерживаются.
-- Тесты: 66 (41 core + 14 carriers + 11 CLI); e2e после изменений: TLS/WS 64 МиБ ≈ 52.7 MiB/s (442 Мбит/с), media 64 МиБ ≈ 38.3 MiB/s (322 Мбит/с), voice 16 МиБ ≈ 38.0 MiB/s, SOCKS5 blob 200 КиБ идентичен.
-- Осознанно отложено: 0-RTT resumption/тикеты, KEY_UPDATE, адаптивный FEC/dup по потерям, reconnect/migration (M4), 20-мс каденция/комфорт-шум, реальные DPI/ML-замеры.
+- Тесты: 72 (45 core + 14 carriers + 13 CLI); e2e после изменений: TLS/WS 64 МиБ ≈ 52.7 MiB/s (442 Мбит/с), media 64 МиБ ≈ 38.3 MiB/s (322 Мбит/с), voice 16 МиБ ≈ 38.0 MiB/s, SOCKS5 blob 200 КиБ идентичен.
+- Осознанно отложено: адаптивный FEC/dup по потерям, reconnect/migration по инициативе клиента без потери носителя, 20-мс каденция/комфорт-шум, реальные DPI/ML-замеры.
+
+**0-RTT resumption, KEY_UPDATE и reconnect/ATTACH:**
+- **Session tickets:** сервер выдаёт 57-байтный AEAD-тикет (версия, nonce, `ticket_id/session_id/issued_at/expires_at`, тег); ключ тикета = SHA-256 от seed'а Ed25519-идентичности (тикеты валидны после рестарта сервера с тем же `--seed`). Тикет добавляется хвостом `OshResp` (`[len u16][ticket]`), TTL 24 ч (настраивается), одноразовый (in-memory replay-кэш на 8192 id; не персистится между рестартами).
+- **0-RTT resume:** `OshResumeClient::start(ticket, session_id, exporter)` сразу выводит ключи из `(ticket, client_random)`; `established_0rtt()` даёт состояние для early data до ответа сервера. `OshServer::resume` расшифровывает/валидирует тикет, проверяет expiry/replay, выводит те же ключи, возвращает confirm (SHA-256 от resume-secret + hello + server_random) и свежий тикет. Сообщения `KIND_OSH_RESUME=4`, `KIND_OSH_RESUME_ACK=5`, `KIND_OSH_RESUME_FAIL=6`. Тесты: early data, ротация тикета, replay, expiry, tamper.
+- **KEY_UPDATE:** `FrameType::KeyUpdate=9`; бит 0 `flags` — key phase. `Session::initiate_key_update()` переключает phase, выводит следующий directional-ключ (HKDF-цепочка) и шлёт KeyUpdate; приёмник переключает epoch на первом валидном кадре нового phase (или на KeyUpdate), держит `prev_recv_key` для опоздавших кадров старой эпохи. `Node` ротирует ключи автоматически раз в час (`with_rekey_secs`).
+- **Reconnect/ATTACH:** `Node` хранит `Option<Box<dyn Carrier>>`, переживает потерю носителя (событие `CarrierLost`), держит streams/L3 в grace-окне 60 с и принимает `ReplaceTransport { carrier, session }`. L3-пакеты во время обрыва буферизуются (до 64) и досылаются после ATTACH; для UDP действует liveness-таймаут 4×keepalive. Сервер держит `NodeRegistry` по `session_id`: resume-соединение ATTACHится к живому Node, либо (после рестарта) создаёт новый Node с resumed-ключами. Клиент `socks`/`tun` запускает reconnect-supervisor: переподключение носителя + ticket-resume (fallback на полный handshake) с backoff 200 мс…5 с.
+- **Тесты:** `replace_transport_restores_connectivity_and_flushes_offline_l3`, `proxy_stream_survives_transport_replacement` (TCP-прокси-поток жив после смены транспорта).
+- **E2E reconnect:** SOCKS через TLS/WS → сервер убит и перезапущен с тем же seed → клиент сам возобновил сессию (`resumed session 766ed65e ... in 0.15 ms`), session_id сохранён, новый запрос через SOCKS — HTTP 200.
+- Отложено: CLI-интеграция early data (ядро умеет 0-RTT, CLI ждёт resume-ack), миграция без потери носителя, персистентность replay-кэша тикетов, адаптивный FEC/dup, 20-мс каденция/шум, IPv6.
 
 ---
 
@@ -702,13 +711,13 @@ UTBP/ (→ при переименовании: allotrope/)
 | **M0. Спека** | Этот документ; выбрать имя (Allotrope), зафиксировать wire-формат ATP/1, OSH, дескриптор | Ревью и заморозка v0.1 |
 | **M1. Ядро** | `atp-core`: кадры, OSH (X25519+ML-KEM), AEAD, мультиплексор, FEC/ARQ, CC; простой UDP-носитель (без мимикрии) | Два процесса обмениваются трафиком; бенчмарки T1–T3; unit-тесты крипто |
 | **M2. TLS-носитель** | TLS 1.3 + WebSocket, decoy reverse proxy/сайт, dev-PKI `certgen` (плюс приём готовых ACME-PEM), SOCKS5-план и мультиплексированный node | ✅ PoC: браузер/curl ходит через SOCKS5; decoy-пробы 200/404; 49 тестов; e2e bench+proxy. Отложено: H2, браузерный ClientHello, авто-ACME, UDP ASSOCIATE |
-| **M3. Медиа-носитель** | DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка кадров, STUN decoy (Binding Success), UDP-мультиплексор, CLI `--carrier media`, shaping `--media-profile voice\|video` | ✅ PoC: ping/echo/bench/socks поверх DTLS-SRTP; STUN-проба валидна; RTP-extension padding 140–220/900–1200 Б; 63 теста. Отложено: полный ICE/RTCP, 20-мс каденция/комфорт-шум/пейсинг, DTLS 1.3, браузерные WebRTC-пиры |
+| **M3. Медиа-носитель** | DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка кадров, STUN decoy (Binding Success), UDP-мультиплексор, CLI `--carrier media`, shaping `--media-profile voice\|video` | ✅ PoC: ping/echo/bench/socks поверх DTLS-SRTP; STUN-проба валидна; RTP-extension padding 140–220/900–1200 Б; 72 теста. Отложено: полный ICE/RTCP, 20-мс каденция/комфорт-шум, DTLS 1.3, браузерные WebRTC-пиры |
 | **M4. Пул и выбор** | Дескриптор + подпись, карта сети, скоринг, детектор троттлинга, ATTACH/миграция, dual-path | T4/T5; клиент сам выбирает носитель в лабораторных сетях |
-| **M5. Клиенты** | L3-план (raw IP в ATP-датаграммах), FEC L3 (`--l3-fec`), `atp tun` (macOS utun / Linux TUN), exit-TUN `ExitL3`; далее Wintun/VpnService, split tunneling, kill switch, DNS | 🟡 частично: L3 data plane + FEC + TUN macOS/Linux + exit `--tun-address`; 63 теста. Отложено: Windows Wintun, Android VpnService, IPv6, авто-маршруты/DNS/NAT, ручной прогон под root |
+| **M5. Клиенты** | L3-план (raw IP в ATP-датаграммах), FEC L3 (`--l3-fec`), `atp tun` (macOS utun / Linux TUN), exit-TUN `ExitL3`; далее Wintun/VpnService, split tunneling, kill switch, DNS | 🟡 частично: L3 data plane + FEC + TUN macOS/Linux + exit `--tun-address`; 72 теста; reconnect/ATTACH общий для SOCKS и L3 (0-RTT ticket resume, ReplaceTransport). Отложено: Windows Wintun, Android VpnService, IPv6, авто-маршруты/DNS/NAT, ручной прогон под root |
 | **M6. Расширение** | QUIC-носитель, CDN-носитель, game-носитель (эксперим.), survival-режим/Post | T9; каталог носителей работает из одного ядра |
 | **M7. Устойчивость** | Шейпинг/ML-оценка, ротация шаблонов, fuzzing, пентест протокола, замеры в реальных сетях РФ | Отчёт по T1–T11; план обновления покрытия |
 
-**Фактический статус (декабрь 2026):** M0–M3 ✅ (PoC + полировка shaping/FEC), ядро отполировано (flow control, SACK fast recovery, pacing, keepalive), M5 🟡 (L3 + FEC + TUN macOS/Linux); следующие — оставшаяся полировка (0-RTT/KEY_UPDATE, адаптивный FEC, каденция/шум, IPv6/авто-DNS), M4 (пул/авто-выбор).
+**Фактический статус (декабрь 2026):** M0–M3 ✅ (PoC + shaping/FEC), ядро отполировано (flow control, SACK fast recovery, pacing, keepalive, 0-RTT тикеты, KEY_UPDATE, reconnect/ATTACH), M5 🟡 (L3 + FEC + TUN macOS/Linux); следующие — адаптивный FEC/dup, каденция/шум, IPv6/авто-DNS, CLI early data, M4 (пул/авто-выбор).
 
 **MVP (self-hosted v1):** M1 + M2 + M5 (TLS-носитель + decoy, Windows/macOS/Android, один узел = ингресс + exit, без multi-hop и без обязательного пула). **Дифференциация:** M3 + M4 (медиа-носитель для игр, пул/миграция) → полиморфизм и auto-select. **Выживание:** M6.
 

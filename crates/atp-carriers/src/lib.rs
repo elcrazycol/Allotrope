@@ -35,6 +35,12 @@ pub use tls_ws::{
 pub const KIND_OSH_INIT: u8 = 1;
 pub const KIND_OSH_RESP: u8 = 2;
 pub const KIND_FRAME: u8 = 3;
+/// OSH ticket-based resumption: client hello with a session ticket.
+pub const KIND_OSH_RESUME: u8 = 4;
+/// OSH resumption ack: server confirmation + fresh ticket.
+pub const KIND_OSH_RESUME_ACK: u8 = 5;
+/// OSH resumption rejected (expired/replayed/unknown ticket).
+pub const KIND_OSH_RESUME_FAIL: u8 = 6;
 
 /// Default receive buffer for the plain UDP carrier (8 MiB).
 pub const DEFAULT_RECV_BUF: usize = 8 * 1024 * 1024;

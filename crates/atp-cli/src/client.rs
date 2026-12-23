@@ -8,16 +8,16 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use atp_carriers::{
     connect_tls_ws, Carrier, TlsClientOptions, UdpCarrier, DEFAULT_WS_PATH, KIND_FRAME,
-    KIND_OSH_INIT, KIND_OSH_RESP,
+    KIND_OSH_INIT, KIND_OSH_RESP, KIND_OSH_RESUME, KIND_OSH_RESUME_ACK, KIND_OSH_RESUME_FAIL,
 };
 use atp_core::crypto::IdentityVerifier;
-use atp_core::osh::OshClient;
+use atp_core::osh::{OshClient, OshEstablished, OshResumeClient};
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_ack_payload, StreamSender};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use crate::node::{bridge_tcp_stream, Node, NodeConfig, NodeHandle, NodeRole};
+use crate::node::{bridge_tcp_stream, Node, NodeConfig, NodeEvent, NodeHandle, NodeRole};
 use crate::proxy_proto;
 
 /// Carrier selection shared by client subcommands.
@@ -129,18 +129,14 @@ struct Conn {
     session_id: u32,
     handshake_ms: f64,
     label: String,
+    ticket: Option<Vec<u8>>,
 }
 
-async fn connect(
-    server_input: &str,
-    server_addr: SocketAddr,
-    opts: &CarrierArgs,
-    server_pub: [u8; 32],
-) -> Result<Conn> {
-    let verifier =
-        IdentityVerifier::from_bytes(&server_pub).context("invalid server public key")?;
-    let (mut carrier, label) = make_carrier(opts, server_input, server_addr).await?;
-
+/// Perform a full OSH handshake over `carrier`.
+async fn full_osh_handshake(
+    carrier: &mut dyn Carrier,
+    verifier: &IdentityVerifier,
+) -> Result<(OshEstablished, f64)> {
     let client = OshClient::start();
     let started = Instant::now();
     carrier
@@ -162,9 +158,23 @@ async fn connect(
     };
 
     let established = client
-        .finish(&response_payload, &verifier, b"")
+        .finish(&response_payload, verifier, b"")
         .context("OSH verification/derivation failed")?;
     let handshake_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok((established, handshake_ms))
+}
+
+async fn connect(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+) -> Result<Conn> {
+    let verifier =
+        IdentityVerifier::from_bytes(&server_pub).context("invalid server public key")?;
+    let (mut carrier, label) = make_carrier(opts, server_input, server_addr).await?;
+    let (established, handshake_ms) = full_osh_handshake(carrier.as_mut(), &verifier).await?;
+    let ticket = established.ticket.clone();
     let session_id = established.session_id;
 
     Ok(Conn {
@@ -173,6 +183,7 @@ async fn connect(
         session_id,
         handshake_ms,
         label,
+        ticket,
     })
 }
 
@@ -181,6 +192,187 @@ fn print_connected(conn: &Conn) {
         "handshake: {:.2} ms | session={:08x} | carrier={}",
         conn.handshake_ms, conn.session_id, conn.label
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ticket-based reconnect / ATTACH
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ResumeCreds {
+    session_id: u32,
+    ticket: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct ReconnectTarget {
+    server_input: String,
+    server_addr: SocketAddr,
+    carrier_opts: CarrierArgs,
+    server_pub: [u8; 32],
+    verbose: bool,
+}
+
+enum ResumeReply {
+    Ack(Vec<u8>),
+    Rejected,
+}
+
+async fn wait_resume_reply(carrier: &mut dyn Carrier, deadline: Instant) -> Result<ResumeReply> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("OSH resume timed out");
+        }
+        let recv = tokio::time::timeout(remaining, carrier.recv())
+            .await
+            .map_err(|_| anyhow!("OSH resume timed out"))?
+            .context("carrier recv failed during OSH resume")?;
+        let Some((kind, payload)) = recv else {
+            bail!("carrier closed during OSH resume");
+        };
+        match kind {
+            KIND_OSH_RESUME_ACK => return Ok(ResumeReply::Ack(payload)),
+            KIND_OSH_RESUME_FAIL => return Ok(ResumeReply::Rejected),
+            _ => {}
+        }
+    }
+}
+
+/// One reconnect attempt: try ticket resumption first (same session id, state
+/// preserved on both sides); fall back to a full handshake if the server
+/// rejects the ticket (e.g. it restarted or the ticket expired).
+async fn reconnect_once(
+    target: &ReconnectTarget,
+    creds: &ResumeCreds,
+) -> Result<(Box<dyn Carrier>, Session, Option<Vec<u8>>, u32)> {
+    let verifier =
+        IdentityVerifier::from_bytes(&target.server_pub).context("invalid server public key")?;
+
+    if !creds.ticket.is_empty() {
+        let (mut carrier, label) = make_carrier(
+            &target.carrier_opts,
+            &target.server_input,
+            target.server_addr,
+        )
+        .await?;
+        let resume = OshResumeClient::start(&creds.ticket, creds.session_id, b"")?;
+        let started = Instant::now();
+        carrier
+            .send(KIND_OSH_RESUME, resume.resume_bytes())
+            .await
+            .context("failed to send OSH resume")?;
+        let reply =
+            wait_resume_reply(carrier.as_mut(), Instant::now() + Duration::from_secs(3)).await;
+        match reply {
+            Ok(ResumeReply::Ack(payload)) => {
+                let established = resume
+                    .finish(&payload)
+                    .context("OSH resume verification failed")?;
+                let sid = established.session_id;
+                let ticket = established.ticket.clone();
+                if target.verbose {
+                    eprintln!(
+                        "reconnect: resumed session {sid:08x} via {label} in {:.2} ms (0-RTT capable)",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                return Ok((
+                    carrier,
+                    Session::from_established(&established),
+                    ticket,
+                    sid,
+                ));
+            }
+            Ok(ResumeReply::Rejected) => {
+                if target.verbose {
+                    eprintln!("reconnect: resume ticket rejected; falling back to full handshake");
+                }
+                // Drop this carrier and establish a fresh session below.
+            }
+            Err(e) => return Err(e.context("resume attempt failed")),
+        }
+    }
+
+    let (mut carrier, label) = make_carrier(
+        &target.carrier_opts,
+        &target.server_input,
+        target.server_addr,
+    )
+    .await?;
+    let (established, ms) = full_osh_handshake(carrier.as_mut(), &verifier).await?;
+    let sid = established.session_id;
+    let ticket = established.ticket.clone();
+    if target.verbose {
+        eprintln!("reconnect: full handshake session {sid:08x} via {label} in {ms:.2} ms");
+    }
+    Ok((
+        carrier,
+        Session::from_established(&established),
+        ticket,
+        sid,
+    ))
+}
+
+async fn reconnect_supervisor(
+    target: ReconnectTarget,
+    node: NodeHandle,
+    mut events: mpsc::UnboundedReceiver<NodeEvent>,
+    mut creds: ResumeCreds,
+) {
+    while let Some(event) = events.recv().await {
+        if event != NodeEvent::CarrierLost {
+            continue;
+        }
+        let mut delay = Duration::from_millis(200);
+        loop {
+            match reconnect_once(&target, &creds).await {
+                Ok((carrier, session, ticket, sid)) => {
+                    let next_creds = ResumeCreds {
+                        session_id: sid,
+                        ticket: ticket.unwrap_or_default(),
+                    };
+                    match node.replace_transport(carrier, session).await {
+                        Ok(()) => {
+                            creds = next_creds;
+                            break;
+                        }
+                        Err(values) => {
+                            let (carrier, session) = *values;
+                            // Node task died: retry with a fresh session if possible.
+                            let _ = (carrier, session);
+                            if target.verbose {
+                                eprintln!("reconnect: node ended; stopping supervisor");
+                            }
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if target.verbose {
+                        eprintln!("reconnect attempt failed: {e:#}; retrying in {delay:?}");
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+}
+
+fn spawn_reconnect(
+    target: ReconnectTarget,
+    node: NodeHandle,
+    events: mpsc::UnboundedReceiver<NodeEvent>,
+    creds: ResumeCreds,
+) {
+    if target.verbose {
+        eprintln!(
+            "reconnect supervisor started (session {:08x})",
+            creds.session_id
+        );
+    }
+    tokio::spawn(reconnect_supervisor(target, node, events, creds));
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -495,13 +687,31 @@ pub async fn run_socks(
     }
     let conn = connect(server_input, server_addr, opts, server_pub).await?;
     print_connected(&conn);
+    let label = conn.label.clone();
+    let session_id = conn.session_id;
+    let ticket = conn.ticket.clone();
 
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (node, _node_task) = Node::spawn(
         conn.carrier,
         conn.session,
         NodeRole::Client,
-        NodeConfig::client(verbose),
+        NodeConfig::client(verbose).with_event_tx(event_tx),
     );
+    if let Some(ticket) = ticket.filter(|t| !t.is_empty()) {
+        spawn_reconnect(
+            ReconnectTarget {
+                server_input: server_input.to_string(),
+                server_addr,
+                carrier_opts: opts.clone(),
+                server_pub,
+                verbose,
+            },
+            node.clone(),
+            event_rx,
+            ResumeCreds { session_id, ticket },
+        );
+    }
 
     let listener = TcpListener::bind(listen)
         .await
@@ -509,7 +719,7 @@ pub async fn run_socks(
     println!(
         "SOCKS5 proxy listening on {} (CONNECT, no-auth) | carrier={}",
         listener.local_addr()?,
-        conn.label
+        label
     );
 
     loop {
@@ -613,14 +823,33 @@ pub async fn run_tun(
 
     let conn = connect(server_input, server_addr, opts, server_pub).await?;
     print_connected(&conn);
+    let session_id = conn.session_id;
+    let ticket = conn.ticket.clone();
 
     let (tun_tx, tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (node, mut node_task) = Node::spawn(
         conn.carrier,
         conn.session,
         NodeRole::Client,
-        NodeConfig::client_l3(verbose, tun_tx).with_l3_fec(l3_fec),
+        NodeConfig::client_l3(verbose, tun_tx)
+            .with_l3_fec(l3_fec)
+            .with_event_tx(event_tx),
     );
+    if let Some(ticket) = ticket.filter(|t| !t.is_empty()) {
+        spawn_reconnect(
+            ReconnectTarget {
+                server_input: server_input.to_string(),
+                server_addr,
+                carrier_opts: opts.clone(),
+                server_pub,
+                verbose,
+            },
+            node.clone(),
+            event_rx,
+            ResumeCreds { session_id, ticket },
+        );
+    }
     let (mut reader, mut writer) = dev.split();
 
     let writer_task = tokio::spawn(async move {

@@ -38,6 +38,7 @@ pub enum FrameType {
     Ping = 6,
     Pong = 7,
     Ctrl = 8,
+    KeyUpdate = 9,
 }
 
 impl FrameType {
@@ -51,6 +52,7 @@ impl FrameType {
             6 => Ok(Self::Ping),
             7 => Ok(Self::Pong),
             8 => Ok(Self::Ctrl),
+            9 => Ok(Self::KeyUpdate),
             _ => Err(Error::Malformed("unknown frame type")),
         }
     }

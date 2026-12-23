@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use atp_carriers::{Carrier, KIND_FRAME};
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{
@@ -44,6 +44,13 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const BENCH_STREAM_ID: u32 = 1;
 /// Send an encrypted PING after 15 s of outbound silence (keeps UDP NAT maps alive).
 const DEFAULT_KEEPALIVE_MS: u64 = 15_000;
+/// Rotate traffic keys every hour (or on demand via KEY_UPDATE).
+const DEFAULT_REKEY_SECS: u64 = 3600;
+/// Keep session state alive this long after the carrier is lost so a resumed
+/// transport can be attached without dropping streams.
+const CARRIER_LOST_GRACE_SECS: u64 = 60;
+/// Maximum L3 packets buffered while the carrier is being reconnected.
+const MAX_L3_OFFLINE_QUEUE: usize = 64;
 
 /// Datagram flow id used by the L3 (TUN) forwarding plan.
 pub const L3_FLOW_ID: u32 = 0;
@@ -115,6 +122,13 @@ pub enum NodeRole {
     Server,
 }
 
+/// Lifecycle notifications emitted by a node (used by the reconnect supervisor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeEvent {
+    CarrierLost,
+    CarrierRestored,
+}
+
 #[derive(Clone)]
 pub struct NodeConfig {
     /// Echo received datagrams back (server-side `atp echo`).
@@ -131,6 +145,10 @@ pub struct NodeConfig {
     /// Send an encrypted PING when no frame was sent for this many ms
     /// (NAT keepalive / liveness). `0` disables.
     pub keepalive_ms: u64,
+    /// Optional event sink for carrier lifecycle notifications.
+    pub event_tx: Option<mpsc::UnboundedSender<NodeEvent>>,
+    /// Automatic KEY_UPDATE interval in seconds (`0` disables).
+    pub rekey_secs: u64,
 }
 
 impl NodeConfig {
@@ -143,8 +161,11 @@ impl NodeConfig {
             l3_out: None,
             l3_fec: None,
             keepalive_ms: 0,
+            event_tx: None,
+            rekey_secs: 0,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
+        .with_rekey_secs(DEFAULT_REKEY_SECS)
     }
 
     pub fn server(verbose: bool) -> Self {
@@ -156,8 +177,11 @@ impl NodeConfig {
             l3_out: None,
             l3_fec: None,
             keepalive_ms: 0,
+            event_tx: None,
+            rekey_secs: 0,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
+        .with_rekey_secs(DEFAULT_REKEY_SECS)
     }
 
     pub fn client_l3(verbose: bool, l3_out: mpsc::UnboundedSender<Vec<u8>>) -> Self {
@@ -169,8 +193,11 @@ impl NodeConfig {
             l3_out: Some(l3_out),
             l3_fec: None,
             keepalive_ms: 0,
+            event_tx: None,
+            rekey_secs: 0,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
+        .with_rekey_secs(DEFAULT_REKEY_SECS)
     }
 
     pub fn server_l3(verbose: bool, l3_out: mpsc::UnboundedSender<Vec<u8>>) -> Self {
@@ -182,8 +209,11 @@ impl NodeConfig {
             l3_out: Some(l3_out),
             l3_fec: None,
             keepalive_ms: 0,
+            event_tx: None,
+            rekey_secs: 0,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
+        .with_rekey_secs(DEFAULT_REKEY_SECS)
     }
 
     /// Enable (or disable) FEC protection for outbound L3 datagrams.
@@ -195,6 +225,18 @@ impl NodeConfig {
     /// Override the idle keepalive interval in milliseconds (`0` disables).
     pub fn with_keepalive_ms(mut self, keepalive_ms: u64) -> Self {
         self.keepalive_ms = keepalive_ms;
+        self
+    }
+
+    /// Attach a lifecycle event sink (carrier lost / restored).
+    pub fn with_event_tx(mut self, tx: mpsc::UnboundedSender<NodeEvent>) -> Self {
+        self.event_tx = Some(tx);
+        self
+    }
+
+    /// Override the automatic KEY_UPDATE interval in seconds (`0` disables).
+    pub fn with_rekey_secs(mut self, rekey_secs: u64) -> Self {
+        self.rekey_secs = rekey_secs;
         self
     }
 }
@@ -226,7 +268,17 @@ pub enum NodeCmd {
     },
     /// Send one raw IP packet as an L3 datagram (TUN plan).
     SendIp(Vec<u8>),
+    /// Swap the underlying carrier and install a resumed Session (same
+    /// Session id, fresh keys) while keeping all streams/state alive.
+    ReplaceTransport {
+        carrier: Box<dyn Carrier>,
+        session: Box<Session>,
+    },
 }
+
+/// Failed replacement returns ownership of the carrier and session, boxed to
+/// keep the error type small.
+type ReplacedTransport = Box<(Box<dyn Carrier>, Session)>;
 
 /// Cloneable handle for opening streams and sending data through a node.
 #[derive(Clone)]
@@ -280,6 +332,32 @@ impl NodeHandle {
             .send(NodeCmd::SendIp(packet))
             .await
             .map_err(|_| ())
+    }
+
+    /// Attach a new carrier and resumed session (after a carrier failure).
+    /// On failure returns the carrier and session back so the caller can
+    /// create a fresh node instead.
+    pub async fn replace_transport(
+        &self,
+        carrier: Box<dyn Carrier>,
+        session: Session,
+    ) -> std::result::Result<(), ReplacedTransport> {
+        let cmd = NodeCmd::ReplaceTransport {
+            carrier,
+            session: Box::new(session),
+        };
+        match self.cmd_tx.send(cmd).await {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendError(NodeCmd::ReplaceTransport { carrier, session })) => {
+                Err(Box::new((carrier, *session)))
+            }
+            Err(_) => unreachable!("replace_transport only sends ReplaceTransport"),
+        }
+    }
+
+    /// True if both handles address the same node task.
+    pub fn same_channel(&self, other: &NodeHandle) -> bool {
+        self.cmd_tx.same_channel(&other.cmd_tx)
     }
 }
 
@@ -386,7 +464,7 @@ enum Step {
 
 /// The node task. Created via [`Node::spawn`].
 pub struct Node {
-    carrier: Box<dyn Carrier>,
+    carrier: Option<Box<dyn Carrier>>,
     session: Session,
     role: NodeRole,
     config: NodeConfig,
@@ -398,7 +476,11 @@ pub struct Node {
     l3_fec_pending: Vec<(u32, Vec<u8>)>,
     l3_fec_first_at: Option<Instant>,
     last_tx_at: Instant,
+    last_rx_at: Instant,
+    carrier_lost_at: Option<Instant>,
+    last_rekey_at: Instant,
     keepalive_counter: u64,
+    l3_offline_queue: Vec<Vec<u8>>,
 }
 
 impl Node {
@@ -414,7 +496,7 @@ impl Node {
             cmd_tx: cmd_tx.clone(),
         };
         let node = Node {
-            carrier,
+            carrier: Some(carrier),
             session,
             role,
             config,
@@ -426,7 +508,11 @@ impl Node {
             l3_fec_pending: Vec::new(),
             l3_fec_first_at: None,
             last_tx_at: Instant::now(),
+            last_rx_at: Instant::now(),
+            carrier_lost_at: None,
+            last_rekey_at: Instant::now(),
             keepalive_counter: 1,
+            l3_offline_queue: Vec::new(),
         };
         let task = tokio::spawn(async move {
             let verbose = node.config.verbose;
@@ -444,39 +530,97 @@ impl Node {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
-            let step = tokio::select! {
-                r = self.carrier.recv() => Step::Inbound(r),
-                c = self.cmd_rx.recv() => Step::Cmd(c),
-                _ = ticker.tick() => Step::Tick,
+            let step = if let Some(carrier) = self.carrier.as_mut() {
+                let cmd_rx = &mut self.cmd_rx;
+                tokio::select! {
+                    r = carrier.recv() => Step::Inbound(r),
+                    c = cmd_rx.recv() => Step::Cmd(c),
+                    _ = ticker.tick() => Step::Tick,
+                }
+            } else {
+                tokio::select! {
+                    c = self.cmd_rx.recv() => Step::Cmd(c),
+                    _ = ticker.tick() => Step::Tick,
+                }
             };
 
             match step {
                 Step::Inbound(Ok(Some((kind, payload)))) => {
+                    self.last_rx_at = Instant::now();
                     if kind == KIND_FRAME {
                         self.handle_frame(&payload).await?;
                     }
                 }
-                Step::Inbound(Ok(None)) => break,
-                Step::Inbound(Err(e)) => return Err(anyhow!("carrier recv failed: {e}")),
+                Step::Inbound(Ok(None)) => self.on_carrier_lost(),
+                Step::Inbound(Err(e)) => {
+                    if self.config.verbose {
+                        eprintln!("node: carrier recv failed: {e}");
+                    }
+                    self.on_carrier_lost();
+                }
                 Step::Cmd(Some(cmd)) => self.handle_cmd(cmd).await?,
                 Step::Cmd(None) => break,
                 Step::Tick => {}
             }
 
-            if self.l3_fec_due(Instant::now()) {
-                self.flush_l3_fec().await?;
+            // Keep state alive without a carrier for a grace period so a
+            // resumed transport can be attached without dropping streams.
+            if self.carrier.is_none() {
+                if let Some(lost_at) = self.carrier_lost_at {
+                    if lost_at.elapsed() >= Duration::from_secs(CARRIER_LOST_GRACE_SECS) {
+                        break;
+                    }
+                }
             }
-            if self.config.keepalive_ms > 0
-                && self.last_tx_at.elapsed() >= Duration::from_millis(self.config.keepalive_ms)
-            {
-                let cookie = self.keepalive_counter.to_be_bytes();
-                self.keepalive_counter = self.keepalive_counter.wrapping_add(1);
-                let frame = self.session.seal_ping(&cookie)?;
-                self.send_frame(&frame).await?;
+
+            let now = Instant::now();
+            if self.carrier.is_some() {
+                // Media/UDP carriers have no FIN: treat prolonged silence as a
+                // lost carrier so the reconnect supervisor can resume.
+                if self.config.keepalive_ms > 0 {
+                    let dead_after =
+                        Duration::from_millis(self.config.keepalive_ms.saturating_mul(4));
+                    if self.last_rx_at.elapsed() >= dead_after {
+                        if self.config.verbose {
+                            eprintln!("node: carrier liveness timeout");
+                        }
+                        self.on_carrier_lost();
+                    }
+                }
             }
-            self.pump_outgoing().await?;
+
+            if self.carrier.is_some() {
+                if self.config.rekey_secs > 0
+                    && self.last_rekey_at.elapsed() >= Duration::from_secs(self.config.rekey_secs)
+                {
+                    let frame = self.session.initiate_key_update()?;
+                    self.send_frame(&frame).await?;
+                    self.last_rekey_at = now;
+                }
+                if self.l3_fec_due(now) {
+                    self.flush_l3_fec().await?;
+                }
+                if self.config.keepalive_ms > 0
+                    && self.last_tx_at.elapsed() >= Duration::from_millis(self.config.keepalive_ms)
+                {
+                    let cookie = self.keepalive_counter.to_be_bytes();
+                    self.keepalive_counter = self.keepalive_counter.wrapping_add(1);
+                    let frame = self.session.seal_ping(&cookie)?;
+                    self.send_frame(&frame).await?;
+                }
+                self.pump_outgoing().await?;
+            }
         }
         Ok(())
+    }
+
+    fn on_carrier_lost(&mut self) {
+        if self.carrier.take().is_some() {
+            self.carrier_lost_at = Some(Instant::now());
+            if let Some(tx) = &self.config.event_tx {
+                let _ = tx.send(NodeEvent::CarrierLost);
+            }
+        }
     }
 
     fn l3_fec_due(&self, now: Instant) -> bool {
@@ -498,6 +642,9 @@ impl Node {
     /// A partial block becomes a smaller valid block; a single-packet block
     /// with `r >= 1` is sent with one duplicate parity shard.
     async fn flush_l3_fec(&mut self) -> Result<()> {
+        if self.carrier.is_none() {
+            return Ok(());
+        }
         let Some(fec) = self.config.l3_fec else {
             return Ok(());
         };
@@ -515,12 +662,24 @@ impl Node {
     }
 
     async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
-        self.carrier
-            .send(KIND_FRAME, frame)
-            .await
-            .map_err(|e| anyhow!("carrier send failed: {e}"))?;
-        self.last_tx_at = Instant::now();
-        Ok(())
+        let Some(carrier) = self.carrier.as_mut() else {
+            // Offline: drop datagrams/control frames; reliable streams
+            // retransmit after the carrier is replaced.
+            return Ok(());
+        };
+        match carrier.send(KIND_FRAME, frame).await {
+            Ok(()) => {
+                self.last_tx_at = Instant::now();
+                Ok(())
+            }
+            Err(e) => {
+                if self.config.verbose {
+                    eprintln!("node: carrier send failed: {e}");
+                }
+                self.on_carrier_lost();
+                Ok(())
+            }
+        }
     }
 
     async fn send_control(&mut self, msg: CtrlMsg) -> Result<()> {
@@ -571,20 +730,46 @@ impl Node {
             }
             NodeCmd::SendIp(packet) => {
                 if self.config.l3_enabled {
-                    if let Some(fec) = self.config.l3_fec {
-                        if self.l3_fec_first_at.is_none() {
-                            self.l3_fec_first_at = Some(Instant::now());
-                        }
-                        self.l3_fec_pending.push((L3_FLOW_ID, packet));
-                        if self.l3_fec_pending.len() >= fec.data_shards.max(1) {
-                            self.flush_l3_fec().await?;
+                    if self.carrier.is_none() {
+                        if self.l3_offline_queue.len() < MAX_L3_OFFLINE_QUEUE {
+                            self.l3_offline_queue.push(packet);
                         }
                     } else {
-                        let frame = self.session.seal_datagram(L3_FLOW_ID, &packet)?;
-                        self.send_frame(&frame).await?;
+                        self.queue_or_send_l3(packet).await?;
                     }
                 }
             }
+            NodeCmd::ReplaceTransport { carrier, session } => {
+                self.carrier = Some(carrier);
+                self.session = *session;
+                self.carrier_lost_at = None;
+                self.last_rx_at = Instant::now();
+                self.last_tx_at = Instant::now();
+                self.last_rekey_at = Instant::now();
+                if let Some(tx) = &self.config.event_tx {
+                    let _ = tx.send(NodeEvent::CarrierRestored);
+                }
+                let queued = std::mem::take(&mut self.l3_offline_queue);
+                for packet in queued {
+                    self.queue_or_send_l3(packet).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn queue_or_send_l3(&mut self, packet: Vec<u8>) -> Result<()> {
+        if let Some(fec) = self.config.l3_fec {
+            if self.l3_fec_first_at.is_none() {
+                self.l3_fec_first_at = Some(Instant::now());
+            }
+            self.l3_fec_pending.push((L3_FLOW_ID, packet));
+            if self.l3_fec_pending.len() >= fec.data_shards.max(1) {
+                self.flush_l3_fec().await?;
+            }
+        } else {
+            let frame = self.session.seal_datagram(L3_FLOW_ID, &packet)?;
+            self.send_frame(&frame).await?;
         }
         Ok(())
     }
@@ -775,6 +960,9 @@ impl Node {
     }
 
     async fn pump_outgoing(&mut self) -> Result<()> {
+        if self.carrier.is_none() {
+            return Ok(());
+        }
         let now = Instant::now();
         let sids: Vec<u32> = self.streams.keys().copied().collect();
         let mut to_close: Vec<u32> = Vec::new();
@@ -857,7 +1045,7 @@ mod tests {
     use async_trait::async_trait;
     use atp_carriers::{unwrap, wrap};
     use atp_core::crypto::{IdentityKey, IdentityVerifier};
-    use atp_core::osh::{OshClient, OshServer};
+    use atp_core::osh::{OshClient, OshEstablished, OshServer};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::time::timeout;
@@ -1064,6 +1252,247 @@ mod tests {
 
         client_task.abort();
         server_task.abort();
+    }
+
+    fn make_established() -> (OshEstablished, OshEstablished) {
+        let identity = IdentityKey::generate();
+        let verifier = IdentityVerifier::from_bytes(&identity.public_bytes()).unwrap();
+        let mut osh_server = OshServer::new(identity);
+        let osh_client = OshClient::start();
+        let (resp, server_est) = osh_server.respond(osh_client.init_bytes(), b"").unwrap();
+        let client_est = osh_client.finish(&resp, &verifier, b"").unwrap();
+        (client_est, server_est)
+    }
+
+    fn dead_carrier() -> (ChanCarrier, mpsc::UnboundedReceiver<Vec<u8>>) {
+        // rx side is closed (recv -> None immediately), tx sink is kept alive.
+        let (tx, rx_keep) = mpsc::unbounded_channel();
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+        drop(closed_tx);
+        (
+            ChanCarrier {
+                tx,
+                rx: closed_rx,
+                drop_remaining: None,
+            },
+            rx_keep,
+        )
+    }
+
+    #[tokio::test]
+    async fn replace_transport_restores_connectivity_and_flushes_offline_l3() {
+        let (client_est1, server_est1) = make_established();
+        let (client_est2, server_est2) = make_established();
+
+        let (client_l3_tx, mut client_l3_rx) = mpsc::unbounded_channel();
+        let (server_l3_tx, mut server_l3_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        let (client_dead, _keep_c) = dead_carrier();
+        let (server_dead, _keep_s) = dead_carrier();
+
+        let (client_node, client_task) = Node::spawn(
+            Box::new(client_dead),
+            Session::from_established(&client_est1),
+            NodeRole::Client,
+            NodeConfig::client_l3(false, client_l3_tx)
+                .with_keepalive_ms(0)
+                .with_rekey_secs(0)
+                .with_event_tx(ev_tx),
+        );
+        let (server_node, server_task) = Node::spawn(
+            Box::new(server_dead),
+            Session::from_established(&server_est1),
+            NodeRole::Server,
+            NodeConfig::server_l3(false, server_l3_tx)
+                .with_keepalive_ms(0)
+                .with_rekey_secs(0),
+        );
+
+        // The node detects carrier loss and emits an event.
+        let ev = timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("carrier-lost event timeout")
+            .expect("event channel closed");
+        assert_eq!(ev, NodeEvent::CarrierLost);
+
+        // While offline, L3 packets are queued (bounded) instead of lost.
+        let offline = fake_ipv4([10, 7, 0, 2], [1, 1, 1, 1], b"queued offline");
+        client_node.send_ip(offline.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(server_l3_rx.try_recv().is_err());
+
+        // Install fresh carriers + resumed sessions (simulating ticket resume).
+        let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+        let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+        let live_client = ChanCarrier {
+            tx: c2s_tx,
+            rx: s2c_rx,
+            drop_remaining: None,
+        };
+        let live_server = ChanCarrier {
+            tx: s2c_tx,
+            rx: c2s_rx,
+            drop_remaining: None,
+        };
+        assert!(client_node
+            .replace_transport(
+                Box::new(live_client),
+                Session::from_established(&client_est2),
+            )
+            .await
+            .is_ok());
+        assert!(server_node
+            .replace_transport(
+                Box::new(live_server),
+                Session::from_established(&server_est2),
+            )
+            .await
+            .is_ok());
+
+        let got = timeout(Duration::from_secs(2), server_l3_rx.recv())
+            .await
+            .expect("queued offline packet timeout")
+            .expect("server l3 closed");
+        assert_eq!(got, offline);
+
+        // Fresh traffic in the reverse direction works on the new transport.
+        let down = fake_ipv4([1, 1, 1, 1], [10, 7, 0, 2], b"after attach");
+        server_node.send_ip(down.clone()).await.unwrap();
+        let got = timeout(Duration::from_secs(2), client_l3_rx.recv())
+            .await
+            .expect("downlink timeout")
+            .expect("client l3 closed");
+        assert_eq!(got, down);
+
+        client_task.abort();
+        server_task.abort();
+    }
+
+    async fn collect_stream_bytes(
+        events: &mut mpsc::UnboundedReceiver<StreamEvent>,
+        want: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while out.len() < want {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for {want} bytes");
+            match timeout(remaining, events.recv()).await {
+                Ok(Some(StreamEvent::Data(data))) => out.extend_from_slice(&data),
+                Ok(Some(StreamEvent::RemoteEof)) => break,
+                Ok(None) => break,
+                Err(_) => panic!("stream event timeout"),
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn proxy_stream_survives_transport_replacement() {
+        // Local TCP echo target for the server-side proxy bridge.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = stream.into_split();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match reader.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if writer.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let (client_est1, server_est1) = make_established();
+        let (client_est2, server_est2) = make_established();
+        let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+        let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+
+        let (client_node, client_task) = Node::spawn(
+            Box::new(ChanCarrier {
+                tx: c2s_tx,
+                rx: s2c_rx,
+                drop_remaining: None,
+            }),
+            Session::from_established(&client_est1),
+            NodeRole::Client,
+            NodeConfig::client(false)
+                .with_keepalive_ms(0)
+                .with_rekey_secs(0),
+        );
+        let (server_node, server_task) = Node::spawn(
+            Box::new(ChanCarrier {
+                tx: s2c_tx,
+                rx: c2s_rx,
+                drop_remaining: None,
+            }),
+            Session::from_established(&server_est1),
+            NodeRole::Server,
+            NodeConfig::server(false)
+                .with_keepalive_ms(0)
+                .with_rekey_secs(0),
+        );
+
+        let (sid, mut events) = timeout(
+            Duration::from_secs(3),
+            client_node.open_tcp(TargetAddr::Ip(echo_addr)),
+        )
+        .await
+        .expect("open_tcp timeout")
+        .expect("open_tcp failed");
+        client_node
+            .send_data(sid, b"before".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(collect_stream_bytes(&mut events, 6).await, b"before");
+
+        // Swap both ends to fresh carriers + resumed sessions, as the
+        // reconnect supervisor does after a carrier failure.
+        let (c2s_tx2, c2s_rx2) = mpsc::unbounded_channel();
+        let (s2c_tx2, s2c_rx2) = mpsc::unbounded_channel();
+        assert!(client_node
+            .replace_transport(
+                Box::new(ChanCarrier {
+                    tx: c2s_tx2,
+                    rx: s2c_rx2,
+                    drop_remaining: None,
+                }),
+                Session::from_established(&client_est2),
+            )
+            .await
+            .is_ok());
+        assert!(server_node
+            .replace_transport(
+                Box::new(ChanCarrier {
+                    tx: s2c_tx2,
+                    rx: c2s_rx2,
+                    drop_remaining: None,
+                }),
+                Session::from_established(&server_est2),
+            )
+            .await
+            .is_ok());
+
+        // The same stream id keeps working across the transport migration.
+        let payload = b"after-migration";
+        client_node.send_data(sid, payload.to_vec()).await.unwrap();
+        assert_eq!(
+            collect_stream_bytes(&mut events, payload.len()).await,
+            payload
+        );
+
+        client_task.abort();
+        server_task.abort();
+        echo_task.abort();
     }
 
     #[test]

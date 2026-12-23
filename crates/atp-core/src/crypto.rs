@@ -309,6 +309,19 @@ impl AeadKey {
             .map_err(|_| Error::Crypto("AEAD encryption failed"))
     }
 
+    /// Derive the next traffic key for a key-update epoch (`phase` is 0 or 1).
+    /// Both directions apply the same chained KDF to their own directional key.
+    pub fn derive_update(&self, phase: u8) -> AeadKey {
+        let hk = Hkdf::<Sha256>::new(Some(b"ATP1 key update v1"), &self.key);
+        let mut info = Vec::with_capacity(22);
+        info.extend_from_slice(b"ATP1 key update v1");
+        info.push(phase);
+        let mut out = [0u8; AEAD_KEY_LEN];
+        hk.expand(&info, &mut out)
+            .expect("32-byte HKDF-SHA256 output is valid");
+        AeadKey::from_bytes(out)
+    }
+
     pub fn open(
         &self,
         nonce: &[u8; AEAD_NONCE_LEN],
