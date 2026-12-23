@@ -7,15 +7,23 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
-use atp_carriers::{wrap, KIND_FRAME, KIND_OSH_INIT, KIND_OSH_RESP};
+use anyhow::{anyhow, bail, Context, Result};
+use atp_carriers::{
+    wrap, Carrier, TlsServerOptions, TlsWsListener, TlsWsServerStream, KIND_FRAME, KIND_OSH_INIT,
+    KIND_OSH_RESP,
+};
 use atp_core::crypto::IdentityKey;
 use atp_core::osh::OshServer;
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_stream_payload, StreamReceiver};
 use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+
+use crate::node::{Node, NodeConfig, NodeRole};
 
 const RECV_BUF: usize = 65536;
 
@@ -142,7 +150,7 @@ async fn send_frame(socket: &UdpSocket, addr: SocketAddr, frame: &[u8], verbose:
     }
 }
 
-pub async fn run(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Result<()> {
+pub async fn run_udp(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Result<()> {
     let identity = match seed {
         Some(seed) => IdentityKey::from_seed(&seed),
         None => {
@@ -258,4 +266,122 @@ pub async fn run(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Result<()
             }
         }
     }
+}
+
+fn load_or_generate_identity(seed: Option<[u8; 32]>) -> IdentityKey {
+    match seed {
+        Some(seed) => IdentityKey::from_seed(&seed),
+        None => {
+            let id = IdentityKey::generate();
+            eprintln!(
+                "ephemeral identity generated; seed={} (use --seed to persist)",
+                hex::encode(id.seed())
+            );
+            id
+        }
+    }
+}
+
+/// Run the M2 TLS 1.3 + WebSocket carrier with a decoy website.
+///
+/// Every accepted WebSocket connection is a separate ATP session. The server
+/// supports SOCKS5 proxy streams, ping/pong, datagram echo and reliable upload
+/// benchmarks through the shared [`Node`] runtime.
+pub async fn run_tls(
+    bind: &str,
+    seed: Option<[u8; 32]>,
+    verbose: bool,
+    cert: PathBuf,
+    key: PathBuf,
+    ws_path: String,
+) -> Result<()> {
+    let identity = load_or_generate_identity(seed);
+    let pubkey = identity.public_bytes();
+
+    let bind_addr: SocketAddr = tokio::net::lookup_host(bind)
+        .await
+        .with_context(|| format!("cannot resolve bind address {bind}"))?
+        .next()
+        .ok_or_else(|| anyhow!("no addresses resolved for {bind}"))?;
+
+    let ws_path = if ws_path.is_empty() {
+        atp_carriers::DEFAULT_WS_PATH.to_string()
+    } else {
+        ws_path
+    };
+    let opts = TlsServerOptions {
+        bind: bind_addr,
+        cert_path: cert,
+        key_path: key,
+        ws_path: ws_path.clone(),
+        handshake_timeout: Duration::from_secs(10),
+    };
+    let mut listener = TlsWsListener::bind(opts)
+        .await
+        .context("failed to start TLS/WS listener")?;
+
+    println!("pubkey={}", hex::encode(pubkey));
+    println!(
+        "listening on {} (TLS 1.3 + WebSocket carrier; decoy site: Kestrel Metrics)",
+        listener.local_addr()
+    );
+    println!("websocket path: {ws_path}");
+    println!("press Ctrl-C to stop");
+
+    let osh = Arc::new(Mutex::new(OshServer::new(identity)));
+    while let Some(ws) = listener.accept().await {
+        let osh = osh.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_tls_connection(ws, osh, verbose).await {
+                if verbose {
+                    eprintln!("tls session ended with error: {e:#}");
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn handle_tls_connection(
+    ws: TlsWsServerStream,
+    osh: Arc<Mutex<OshServer>>,
+    verbose: bool,
+) -> Result<()> {
+    let mut carrier: Box<dyn Carrier> = Box::new(ws);
+    let init = tokio::time::timeout(Duration::from_secs(10), carrier.recv())
+        .await
+        .map_err(|_| anyhow!("timed out waiting for OSH init"))?
+        .map_err(|e| anyhow!("carrier recv failed: {e}"))?;
+    let Some((kind, payload)) = init else {
+        bail!("carrier closed before OSH init");
+    };
+    if kind != KIND_OSH_INIT {
+        bail!("expected OSH init envelope (kind {KIND_OSH_INIT}), got kind {kind}");
+    }
+
+    let (resp, established) = {
+        let mut guard = osh.lock().await;
+        guard
+            .respond(&payload, b"")
+            .map_err(|e| anyhow!("OSH error: {e}"))?
+    };
+    carrier
+        .send(KIND_OSH_RESP, &resp)
+        .await
+        .map_err(|e| anyhow!("failed to send OSH response: {e}"))?;
+
+    if verbose {
+        println!("tls session {:08x}: OSH ok", established.session_id);
+    }
+
+    let session = Session::from_established(&established);
+    let (handle, task) = Node::spawn(
+        carrier,
+        session,
+        NodeRole::Server,
+        NodeConfig::server(verbose),
+    );
+    let _ = task.await;
+    drop(handle);
+    Ok(())
 }

@@ -1,50 +1,141 @@
-//! Client-side commands for the M1 UDP PoC.
+//! Client-side commands for Allotrope: TCP/UDP carrier selection, OSH
+//! handshake, ping/echo/bench and the SOCKS5 proxy listener.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
-use atp_carriers::{UdpCarrier, KIND_FRAME, KIND_OSH_INIT, KIND_OSH_RESP};
+use anyhow::{anyhow, bail, Context, Result};
+use atp_carriers::{
+    connect_tls_ws, Carrier, TlsClientOptions, UdpCarrier, DEFAULT_WS_PATH, KIND_FRAME,
+    KIND_OSH_INIT, KIND_OSH_RESP,
+};
 use atp_core::crypto::IdentityVerifier;
 use atp_core::osh::OshClient;
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_ack_payload, StreamSender};
+use tokio::net::{TcpListener, TcpStream};
 
-const RECV_BUF: usize = 65536;
+use crate::node::{bridge_tcp_stream, Node, NodeConfig, NodeHandle, NodeRole};
+use crate::proxy_proto;
+
+/// Carrier selection shared by client subcommands.
+#[derive(clap::Args, Debug, Clone)]
+pub struct CarrierArgs {
+    /// Carrier: `udp` (M1 plain UDP PoC, not stealthy) or `tls`
+    /// (TLS 1.3 + WebSocket with a decoy website).
+    #[arg(long, default_value = "udp")]
+    pub carrier: String,
+    /// TLS SNI / certificate name (default: hostname from --server).
+    #[arg(long)]
+    pub sni: Option<String>,
+    /// Extra CA certificate (PEM) to trust for the TLS carrier.
+    #[arg(long)]
+    pub tls_ca: Option<PathBuf>,
+    /// WebSocket path used by the tunnel (must match the server's --ws-path).
+    #[arg(long, default_value = "/api/events")]
+    pub ws_path: String,
+}
+
+impl CarrierArgs {
+    pub fn is_tls(&self) -> bool {
+        self.carrier.eq_ignore_ascii_case("tls")
+    }
+}
+
+fn host_from_server(input: &str) -> String {
+    if let Some(rest) = input.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.to_string();
+        }
+    }
+    match input.rsplit_once(':') {
+        Some((host, _)) if !host.is_empty() => host.to_string(),
+        _ => input.to_string(),
+    }
+}
+
+async fn make_carrier(
+    opts: &CarrierArgs,
+    server_input: &str,
+    server_addr: SocketAddr,
+) -> Result<(Box<dyn Carrier>, String)> {
+    match opts.carrier.to_ascii_lowercase().as_str() {
+        "udp" => {
+            let carrier = UdpCarrier::connect(server_addr)
+                .await
+                .with_context(|| format!("cannot connect UDP carrier to {server_addr}"))?;
+            Ok((
+                Box::new(carrier),
+                "plain-udp (M1 PoC, not stealthy)".to_string(),
+            ))
+        }
+        "tls" => {
+            let sni = opts
+                .sni
+                .clone()
+                .unwrap_or_else(|| host_from_server(server_input));
+            let ws_path = if opts.ws_path.is_empty() {
+                DEFAULT_WS_PATH.to_string()
+            } else {
+                opts.ws_path.clone()
+            };
+            let mut tls_opts = TlsClientOptions::new(server_addr, &sni);
+            tls_opts.ws_path = ws_path.clone();
+            tls_opts.ca_pem = opts.tls_ca.clone();
+            tls_opts.timeout = Duration::from_secs(10);
+            let carrier = connect_tls_ws(tls_opts)
+                .await
+                .with_context(|| format!("TLS/WS connect to {server_addr} (SNI {sni}) failed"))?;
+            Ok((
+                Box::new(carrier),
+                format!("tls-ws (TLS 1.3 + WebSocket, SNI {sni}, path {ws_path})"),
+            ))
+        }
+        other => bail!("unknown carrier {other:?}; expected `udp` or `tls`"),
+    }
+}
 
 struct Conn {
-    carrier: UdpCarrier,
+    carrier: Box<dyn Carrier>,
     session: Session,
     session_id: u32,
     handshake_ms: f64,
+    label: String,
 }
 
-/// Connect to the plain UDP carrier and perform the OSH handshake.
-async fn handshake(server: SocketAddr, server_pub: [u8; 32]) -> Result<Conn> {
+async fn connect(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+) -> Result<Conn> {
     let verifier =
         IdentityVerifier::from_bytes(&server_pub).context("invalid server public key")?;
-    let carrier = UdpCarrier::connect(server)
-        .await
-        .with_context(|| format!("cannot connect UDP carrier to {server}"))?;
-    let client = OshClient::start();
+    let (mut carrier, label) = make_carrier(opts, server_input, server_addr).await?;
 
+    let client = OshClient::start();
     let started = Instant::now();
     carrier
         .send(KIND_OSH_INIT, client.init_bytes())
         .await
         .context("failed to send OSH init")?;
 
-    let mut buf = vec![0u8; 4096];
-    let (kind, len) = tokio::time::timeout(Duration::from_secs(3), carrier.recv(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("handshake timed out (no OSH response within 3s)"))?
-        .context("failed to receive OSH response")?;
-    if kind != KIND_OSH_RESP {
-        bail!("expected OSH response envelope (kind {KIND_OSH_RESP}), got kind {kind}");
-    }
+    let response_payload = loop {
+        let recv = tokio::time::timeout(Duration::from_secs(5), carrier.recv())
+            .await
+            .map_err(|_| anyhow!("handshake timed out (no OSH response within 5s)"))?
+            .context("carrier recv failed during OSH")?;
+        let Some((kind, payload)) = recv else {
+            bail!("carrier closed before OSH response");
+        };
+        if kind == KIND_OSH_RESP {
+            break payload;
+        }
+    };
 
     let established = client
-        .finish(&buf[..len], &verifier, b"")
+        .finish(&response_payload, &verifier, b"")
         .context("OSH verification/derivation failed")?;
     let handshake_ms = started.elapsed().as_secs_f64() * 1000.0;
     let session_id = established.session_id;
@@ -54,7 +145,15 @@ async fn handshake(server: SocketAddr, server_pub: [u8; 32]) -> Result<Conn> {
         session: Session::from_established(&established),
         session_id,
         handshake_ms,
+        label,
     })
+}
+
+fn print_connected(conn: &Conn) {
+    println!(
+        "handshake: {:.2} ms | session={:08x} | carrier={}",
+        conn.handshake_ms, conn.session_id, conn.label
+    );
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -66,7 +165,9 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 pub async fn run_ping(
-    server: SocketAddr,
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
     server_pub: [u8; 32],
     count: u32,
     interval: Duration,
@@ -74,13 +175,9 @@ pub async fn run_ping(
     if count == 0 {
         bail!("--count must be >= 1");
     }
-    let mut conn = handshake(server, server_pub).await?;
-    println!(
-        "handshake: {:.2} ms | session={:08x} | carrier=plain-udp (M1 PoC)",
-        conn.handshake_ms, conn.session_id
-    );
+    let mut conn = connect(server_input, server_addr, opts, server_pub).await?;
+    print_connected(&conn);
 
-    let mut buf = vec![0u8; RECV_BUF];
     let mut rtts_ms: Vec<f64> = Vec::with_capacity(count as usize);
 
     for i in 0..count {
@@ -98,21 +195,23 @@ pub async fn run_ping(
             if remaining.is_zero() {
                 bail!("PING #{i} timed out");
             }
-            let recv = tokio::time::timeout(remaining, conn.carrier.recv(&mut buf))
+            let recv = tokio::time::timeout(remaining, conn.carrier.recv())
                 .await
-                .map_err(|_| anyhow::anyhow!("PING #{i} timed out"))?
+                .map_err(|_| anyhow!("PING #{i} timed out"))?
                 .context("recv failed")?;
-            let (kind, len) = recv;
+            let Some((kind, payload)) = recv else {
+                bail!("carrier closed during PING #{i}");
+            };
             if kind != KIND_FRAME {
                 continue;
             }
             let events = conn
                 .session
-                .open_frame(&buf[..len])
+                .open_frame(&payload)
                 .context("failed to open PONG frame")?;
             for event in events {
-                if let Inbound::Pong(payload) = event {
-                    if payload == cookie {
+                if let Inbound::Pong(pong) = event {
+                    if pong == cookie {
                         rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
                         break 'wait;
                     }
@@ -144,12 +243,15 @@ pub async fn run_ping(
     Ok(())
 }
 
-pub async fn run_echo(server: SocketAddr, server_pub: [u8; 32], message: &str) -> Result<()> {
-    let mut conn = handshake(server, server_pub).await?;
-    println!(
-        "handshake: {:.2} ms | session={:08x} | carrier=plain-udp (M1 PoC)",
-        conn.handshake_ms, conn.session_id
-    );
+pub async fn run_echo(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+    message: &str,
+) -> Result<()> {
+    let mut conn = connect(server_input, server_addr, opts, server_pub).await?;
+    print_connected(&conn);
 
     let flow_id: u32 = 1;
     let payload = message.as_bytes();
@@ -160,21 +262,23 @@ pub async fn run_echo(server: SocketAddr, server_pub: [u8; 32], message: &str) -
         .await
         .context("failed to send datagram")?;
 
-    let mut buf = vec![0u8; RECV_BUF];
     let deadline = started + Duration::from_secs(3);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             bail!("echo timed out");
         }
-        let (kind, len) = tokio::time::timeout(remaining, conn.carrier.recv(&mut buf))
+        let recv = tokio::time::timeout(remaining, conn.carrier.recv())
             .await
-            .map_err(|_| anyhow::anyhow!("echo timed out"))?
+            .map_err(|_| anyhow!("echo timed out"))?
             .context("recv failed")?;
+        let Some((kind, frame_payload)) = recv else {
+            bail!("carrier closed during echo");
+        };
         if kind != KIND_FRAME {
             continue;
         }
-        let events = conn.session.open_frame(&buf[..len])?;
+        let events = conn.session.open_frame(&frame_payload)?;
         for event in events {
             if let Inbound::Datagram {
                 flow_id: got_flow,
@@ -199,18 +303,18 @@ async fn pump_ack(
     sender: &mut StreamSender,
     stream_id: u32,
     kind: u8,
-    bytes: &[u8],
+    payload: &[u8],
 ) -> Result<()> {
     if kind != KIND_FRAME {
         return Ok(());
     }
     let events = conn
         .session
-        .open_frame(bytes)
+        .open_frame(payload)
         .context("failed to open inbound frame")?;
     for event in events {
-        if let Inbound::Ack(payload) = event {
-            let ack = decode_ack_payload(&payload).context("bad ACK payload")?;
+        if let Inbound::Ack(ack_payload) = event {
+            let ack = decode_ack_payload(&ack_payload).context("bad ACK payload")?;
             if ack.stream_id == stream_id {
                 let fast = sender.on_ack(ack.cum_ack, &ack.sacks, Instant::now());
                 for chunk in fast {
@@ -229,7 +333,9 @@ async fn pump_ack(
 }
 
 pub async fn run_bench(
-    server: SocketAddr,
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
     server_pub: [u8; 32],
     size_mb: u64,
     mss: usize,
@@ -241,18 +347,15 @@ pub async fn run_bench(
     if mss < 64 {
         bail!("--mss must be >= 64");
     }
-    let mut conn = handshake(server, server_pub).await?;
-    println!(
-        "handshake: {:.2} ms | session={:08x} | carrier=plain-udp (M1 PoC)",
-        conn.handshake_ms, conn.session_id
-    );
+    let mut conn = connect(server_input, server_addr, opts, server_pub).await?;
+    print_connected(&conn);
 
     let body_len = size_mb
         .checked_mul(1024 * 1024)
-        .ok_or_else(|| anyhow::anyhow!("--size-mb is too large"))?;
+        .ok_or_else(|| anyhow!("--size-mb is too large"))?;
     let stream_len = body_len
         .checked_add(8)
-        .ok_or_else(|| anyhow::anyhow!("size overflow"))?;
+        .ok_or_else(|| anyhow!("size overflow"))?;
     let stream_id: u32 = 1;
 
     let mut data = vec![0u8; stream_len as usize];
@@ -262,7 +365,6 @@ pub async fn run_bench(
     sender.push(&data);
     drop(data);
 
-    let mut buf = vec![0u8; RECV_BUF];
     let started = Instant::now();
     let mut last_log = Instant::now();
 
@@ -294,13 +396,13 @@ pub async fn run_bench(
             break;
         }
 
-        // 2. Drain all ACKs already queued in the socket (non-blocking).
+        // 2. Drain ACKs already queued in the carrier (non-blocking).
         let mut processed_any = false;
         loop {
-            match conn.carrier.try_recv(&mut buf) {
-                Ok(Some((kind, len))) => {
+            match conn.carrier.try_recv() {
+                Ok(Some((kind, payload))) => {
                     processed_any = true;
-                    pump_ack(&mut conn, &mut sender, stream_id, kind, &buf[..len]).await?;
+                    pump_ack(&mut conn, &mut sender, stream_id, kind, &payload).await?;
                 }
                 Ok(None) => break,
                 Err(e) => return Err(e).context("recv failed"),
@@ -312,11 +414,11 @@ pub async fn run_bench(
 
         // 3. Otherwise wait briefly for the next ACK / RTO tick.
         if !processed_any {
-            match tokio::time::timeout(Duration::from_millis(2), conn.carrier.recv(&mut buf)).await
-            {
-                Ok(Ok((kind, len))) => {
-                    pump_ack(&mut conn, &mut sender, stream_id, kind, &buf[..len]).await?;
+            match tokio::time::timeout(Duration::from_millis(2), conn.carrier.recv()).await {
+                Ok(Ok(Some((kind, payload)))) => {
+                    pump_ack(&mut conn, &mut sender, stream_id, kind, &payload).await?;
                 }
+                Ok(Ok(None)) => bail!("carrier closed during bench"),
                 Ok(Err(e)) => return Err(e).context("recv failed"),
                 Err(_) => {
                     // Periodic tick: lets `poll` trigger RTO retransmissions.
@@ -349,5 +451,81 @@ pub async fn run_bench(
         mss,
         sender.cwnd()
     );
+    Ok(())
+}
+
+/// Run a local SOCKS5 proxy whose TCP CONNECT streams are tunnelled over ATP.
+pub async fn run_socks(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+    listen: &str,
+    verbose: bool,
+) -> Result<()> {
+    if !opts.is_tls() {
+        bail!("`atp socks` currently requires `--carrier tls`");
+    }
+    let conn = connect(server_input, server_addr, opts, server_pub).await?;
+    print_connected(&conn);
+
+    let (node, _node_task) = Node::spawn(
+        conn.carrier,
+        conn.session,
+        NodeRole::Client,
+        NodeConfig::client(verbose),
+    );
+
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("cannot bind SOCKS5 listener on {listen}"))?;
+    println!(
+        "SOCKS5 proxy listening on {} (CONNECT, no-auth) | carrier={}",
+        listener.local_addr()?,
+        conn.label
+    );
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let node = node.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_socks_connection(stream, node, verbose).await {
+                if verbose {
+                    eprintln!("socks {peer}: {e:#}");
+                }
+            }
+        });
+    }
+}
+
+async fn handle_socks_connection(
+    mut stream: TcpStream,
+    node: NodeHandle,
+    verbose: bool,
+) -> Result<()> {
+    let target = proxy_proto::socks5_handshake(&mut stream)
+        .await
+        .map_err(|e| anyhow!("SOCKS5 handshake: {e}"))?;
+    match node.open_tcp(target.clone()).await {
+        Ok((sid, events)) => {
+            proxy_proto::socks5_reply(&mut stream, proxy_proto::SOCKS5_REP_SUCCESS)
+                .await
+                .context("send SOCKS5 reply")?;
+            if verbose {
+                eprintln!("socks: sid={sid} -> {target:?}");
+            }
+            bridge_tcp_stream(stream, sid, node, events).await;
+            if verbose {
+                eprintln!("socks: sid={sid} closed");
+            }
+        }
+        Err(rep) => {
+            let _ = proxy_proto::socks5_reply(&mut stream, rep).await;
+            if verbose {
+                eprintln!("socks: open {target:?} failed rep=0x{rep:02x}");
+            }
+        }
+    }
     Ok(())
 }
