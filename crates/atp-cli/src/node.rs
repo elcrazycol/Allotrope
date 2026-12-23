@@ -729,6 +729,14 @@ impl Node {
                 // queued stream bytes have been transmitted and acknowledged.
             }
             NodeCmd::SendIp(packet) => {
+                if self.config.verbose {
+                    eprintln!(
+                        "node: SendIp {} bytes (l3_enabled={}, carrier={})",
+                        packet.len(),
+                        self.config.l3_enabled,
+                        self.carrier.is_some()
+                    );
+                }
                 if self.config.l3_enabled {
                     if self.carrier.is_none() {
                         if self.l3_offline_queue.len() < MAX_L3_OFFLINE_QUEUE {
@@ -768,6 +776,9 @@ impl Node {
                 self.flush_l3_fec().await?;
             }
         } else {
+            if self.config.verbose {
+                eprintln!("node: l3 tx {} bytes", packet.len());
+            }
             let frame = self.session.seal_datagram(L3_FLOW_ID, &packet)?;
             self.send_frame(&frame).await?;
         }
@@ -794,6 +805,9 @@ impl Node {
                 }
                 Inbound::Datagram { flow_id, payload } => {
                     if self.config.l3_enabled && flow_id == L3_FLOW_ID {
+                        if self.config.verbose {
+                            eprintln!("node: l3 rx flow={flow_id} len={}", payload.len());
+                        }
                         if let Some(tx) = &self.config.l3_out {
                             let _ = tx.send(payload);
                         }

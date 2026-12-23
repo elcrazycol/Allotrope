@@ -13,10 +13,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::node::{L3FecConfig, NodeHandle};
@@ -31,22 +32,44 @@ enum TunKind {
     LinuxTun,
 }
 
+/// Convert a raw fd into a non-blocking `AsyncFd` shared by reader/writer.
+fn make_handle(fd: libc::c_int) -> io::Result<Arc<AsyncFd<OwnedFd>>> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+        // SAFETY: `OwnedFd` owns a valid descriptor that stays open while
+        // registered with the reactor and is unregistered on drop.
+        let handle = AsyncFd::register(owned)?;
+        Ok(Arc::new(handle))
+    }
+}
+
 /// Opened TUN device (Unix). `split()` yields independent reader/writer halves.
 pub struct TunDevice {
     name: String,
-    file: tokio::fs::File,
+    handle: Arc<AsyncFd<OwnedFd>>,
     kind: TunKind,
 }
 
 /// Reader half of a TUN device.
 pub struct TunReader {
-    inner: ReadHalf<tokio::fs::File>,
+    handle: Arc<AsyncFd<OwnedFd>>,
     kind: TunKind,
 }
 
 /// Writer half of a TUN device.
 pub struct TunWriter {
-    inner: WriteHalf<tokio::fs::File>,
+    handle: Arc<AsyncFd<OwnedFd>>,
     kind: TunKind,
 }
 
@@ -56,14 +79,13 @@ impl TunDevice {
     }
 
     pub fn split(self) -> (TunReader, TunWriter) {
-        let (reader, writer) = tokio::io::split(self.file);
         (
             TunReader {
-                inner: reader,
+                handle: Arc::clone(&self.handle),
                 kind: self.kind,
             },
             TunWriter {
-                inner: writer,
+                handle: self.handle,
                 kind: self.kind,
             },
         )
@@ -75,22 +97,58 @@ impl TunReader {
     pub async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.kind {
             TunKind::Utun => {
-                let mut raw = vec![0u8; UTUN_HEADER_LEN + PKT_BUF_LEN];
-                let n = self.inner.read(&mut raw).await?;
-                if n == 0 {
-                    return Ok(0);
+                let mut raw = vec![0u8; UTUN_HEADER_LEN + buf.len()];
+                loop {
+                    let mut guard = self.handle.readable().await?;
+                    let ptr = raw.as_mut_ptr();
+                    let len = raw.len();
+                    let res = guard.try_io(|inner| {
+                        let fd = inner.get_ref().as_raw_fd();
+                        let n = unsafe { libc::read(fd, ptr as *mut libc::c_void, len) };
+                        if n < 0 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(n as usize)
+                        }
+                    });
+                    match res {
+                        Ok(Ok(0)) => return Ok(0),
+                        Ok(Ok(n)) => {
+                            let payload = utun_strip(&raw[..n])?;
+                            if payload.len() > buf.len() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "TUN packet does not fit into buffer",
+                                ));
+                            }
+                            buf[..payload.len()].copy_from_slice(payload);
+                            return Ok(payload.len());
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => continue,
+                    }
                 }
-                let payload = utun_strip(&raw[..n])?;
-                if payload.len() > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TUN packet does not fit into buffer",
-                    ));
-                }
-                buf[..payload.len()].copy_from_slice(payload);
-                Ok(payload.len())
             }
-            TunKind::LinuxTun => self.inner.read(buf).await,
+            TunKind::LinuxTun => loop {
+                let mut guard = self.handle.readable().await?;
+                let ptr = buf.as_mut_ptr();
+                let len = buf.len();
+                let res = guard.try_io(|inner| {
+                    let fd = inner.get_ref().as_raw_fd();
+                    let n = unsafe { libc::read(fd, ptr as *mut libc::c_void, len) };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                });
+                match res {
+                    Ok(Ok(0)) => return Ok(0),
+                    Ok(Ok(n)) => return Ok(n),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => continue,
+                }
+            },
         }
     }
 }
@@ -104,9 +162,34 @@ impl TunWriter {
         match self.kind {
             TunKind::Utun => {
                 let framed = utun_wrap(packet);
-                self.inner.write_all(&framed).await
+                self.write_raw(&framed).await
             }
-            TunKind::LinuxTun => self.inner.write_all(packet).await,
+            TunKind::LinuxTun => self.write_raw(packet).await,
+        }
+    }
+
+    async fn write_raw(&self, data: &[u8]) -> io::Result<()> {
+        loop {
+            let mut guard = self.handle.writable().await?;
+            let ptr = data.as_ptr();
+            let len = data.len();
+            let res = guard.try_io(|inner| {
+                let fd = inner.get_ref().as_raw_fd();
+                let n = unsafe { libc::write(fd, ptr as *const libc::c_void, len) };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            });
+            match res {
+                Ok(Ok(n)) if n == len => return Ok(()),
+                Ok(Ok(_)) => {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "short TUN write"));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => continue,
+            }
         }
     }
 }
@@ -138,7 +221,6 @@ fn utun_wrap(packet: &[u8]) -> Vec<u8> {
 mod platform {
     use super::*;
     use std::ffi::CStr;
-    use std::os::fd::FromRawFd;
 
     const PF_SYSTEM: libc::c_int = 32;
     const AF_SYSTEM: u8 = 32;
@@ -227,10 +309,10 @@ mod platform {
                 .to_string_lossy()
                 .into_owned();
 
-            let file = std::fs::File::from_raw_fd(fd);
+            let handle = make_handle(fd)?;
             Ok(TunDevice {
                 name,
-                file: tokio::fs::File::from_std(file),
+                handle,
                 kind: TunKind::Utun,
             })
         }
@@ -240,8 +322,6 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::os::fd::FromRawFd;
-
     const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
@@ -267,19 +347,30 @@ mod platform {
                 ifr_flags: IFF_TUN | IFF_NO_PI,
                 _pad: [0; 22],
             };
-            for (i, b) in b"atp0".iter().enumerate() {
-                req.ifr_name[i] = *b as libc::c_char;
+            let mut chosen: Option<String> = None;
+            for idx in 0..16u8 {
+                req.ifr_name = [0; 16];
+                let candidate = format!("atp{idx}");
+                for (i, b) in candidate.as_bytes().iter().enumerate() {
+                    req.ifr_name[i] = *b as libc::c_char;
+                }
+                if libc::ioctl(fd, TUNSETIFF as _, &mut req) >= 0 {
+                    chosen = Some(candidate);
+                    break;
+                }
             }
-            if libc::ioctl(fd, TUNSETIFF as _, &mut req) < 0 {
-                let err = io::Error::last_os_error();
-                libc::close(fd);
-                return Err(err);
-            }
-            let name = "atp0".to_string();
-            let file = std::fs::File::from_raw_fd(fd);
+            let name = match chosen {
+                Some(name) => name,
+                None => {
+                    let err = io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(err);
+                }
+            };
+            let handle = make_handle(fd)?;
             Ok(TunDevice {
                 name,
-                file: tokio::fs::File::from_std(file),
+                handle,
                 kind: TunKind::LinuxTun,
             })
         }
@@ -656,14 +747,29 @@ impl ExitL3 {
                     Ok(0) => break,
                     Ok(n) => {
                         let packet = &buf[..n];
+                        let debug = std::env::var_os("ATP_L3_DEBUG").is_some();
+                        if debug {
+                            eprintln!(
+                                "exit: TUN read {n} bytes src={:?} dst={:?}",
+                                ipv4_src(packet),
+                                ipv4_dst(packet)
+                            );
+                        }
                         if let Some(dst) = ipv4_dst(packet) {
                             let tx = hub_task.lock().await.get(&IpAddr::V4(dst)).cloned();
                             if let Some(tx) = tx {
                                 let _ = tx.send(packet.to_vec());
+                            } else if debug {
+                                eprintln!("exit: no session for dst {dst}");
                             }
                         }
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(e) => {
+                        if std::env::var_os("ATP_L3_DEBUG").is_some() {
+                            eprintln!("exit: TUN read error: {e}");
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
                 }
             }
         });
@@ -700,6 +806,15 @@ impl ExitL3 {
         tokio::spawn(async move {
             let mut learned: Option<IpAddr> = None;
             while let Some(packet) = tunnel_packets.recv().await {
+                let debug = std::env::var_os("ATP_L3_DEBUG").is_some();
+                if debug {
+                    eprintln!(
+                        "exit: tunnel -> TUN {} bytes src={:?} dst={:?}",
+                        packet.len(),
+                        ipv4_src(&packet),
+                        ipv4_dst(&packet)
+                    );
+                }
                 if let Some(src) = ipv4_src(&packet) {
                     let ip = IpAddr::V4(src);
                     if learned != Some(ip) {
@@ -708,7 +823,9 @@ impl ExitL3 {
                     }
                 }
                 let mut writer = tun_writer.lock().await;
-                let _ = writer.write_packet(&packet).await;
+                if let Err(e) = writer.write_packet(&packet).await {
+                    eprintln!("exit: TUN write failed: {e}");
+                }
             }
         });
     }

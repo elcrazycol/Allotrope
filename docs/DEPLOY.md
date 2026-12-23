@@ -227,16 +227,20 @@ curl --socks5-hostname 127.0.0.1:1080 -I https://<заблокированный
 На Mac:
 
 ```bash
-# ВАЖНО: наш TUN сейчас только IPv4. Чтобы IPv6-трафик не шёл мимо туннеля,
-# на время теста выключи IPv6 на активном интерфейсе (Wi-Fi / Ethernet):
+# ВАЖНО: отключи Mihomo/Clash/AmneziaVPN и другие TUN-VPN: они перехватывают трафик
+# к серверу (в тесте из-за Mihomo SSH/клиент не доходили до VPS).
+# ВАЖНО: наш TUN только IPv4. Выключи IPv6 на активном интерфейсе:
 networksetup -listallnetworkservices
 sudo networksetup -setv6off Wi-Fi        # потом вернуть: -setv6automatic
 
-sudo $BIN tun --server <IP>:443 --pubkey "$PUB" \
-  --carrier tls --sni status.example.com \
-  --address 10.7.0.2 --peer 10.7.0.1 --mtu 1280 \
-  --l3-fec 4+1 --media-profile voice
-# для media: --carrier media (без --sni)
+# ВАЖНО: системный DNS (роутер 192.168.x.1) через exit недоступен — поставь публичный DNS:
+sudo networksetup -setdnsservers Wi-Fi 1.1.1.1
+# потом вернуть: sudo networksetup -setdnsservers Wi-Fi Empty
+
+sudo $BIN tun --server 144.31.28.240:443 --pubkey "$PUB" \
+  --carrier tls --sni localhost --tls-ca certs/atp-ca.pem \
+  --address 10.7.0.2 --peer 10.7.0.1 --mtu 1280 --l3-fec 4+1
+# для media: --carrier media --address 10.8.0.2 --peer 10.8.0.1 --media-profile voice
 ```
 
 Проверка:
@@ -253,8 +257,9 @@ ping -c 3 1.1.1.1
 ```bash
 sudo route -n delete -net 0.0.0.0 -netmask 128.0.0.0 2>/dev/null || true
 sudo route -n delete -net 128.0.0.0 -netmask 128.0.0.0 2>/dev/null || true
-# вернуть IPv6:
+# вернуть IPv6 и DNS:
 sudo networksetup -setv6automatic Wi-Fi
+sudo networksetup -setdnsservers Wi-Fi Empty
 ```
 
 Если `atp tun` не запускается / падает на конфигурации utun — пришли вывод с `--verbose` и

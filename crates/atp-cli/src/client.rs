@@ -870,6 +870,9 @@ pub async fn run_tun(
             result = reader.read_packet(&mut buf) => match result {
                 Ok(0) => break "TUN closed",
                 Ok(n) => {
+                    if verbose {
+                        eprintln!("tun: read {n} bytes");
+                    }
                     if node.send_ip(buf[..n].to_vec()).await.is_err() {
                         break "node closed";
                     }
