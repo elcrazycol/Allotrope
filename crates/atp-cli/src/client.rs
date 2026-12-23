@@ -1,8 +1,9 @@
 //! Client-side commands for Allotrope: TCP/UDP carrier selection, OSH
 //! handshake, ping/echo/bench and the SOCKS5 proxy listener.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,10 +16,14 @@ use atp_core::osh::{OshClient, OshEstablished, OshResumeClient};
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_ack_payload, StreamSender};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-use crate::node::{bridge_tcp_stream, Node, NodeConfig, NodeEvent, NodeHandle, NodeRole};
+use crate::node::{
+    bridge_tcp_stream, L3FecConfig, Node, NodeConfig, NodeEvent, NodeHandle, NodeRole,
+};
 use crate::proxy_proto;
+use crate::status::ClientStatus;
+use crate::tun::TunDevice;
 
 /// Carrier selection shared by client subcommands.
 #[derive(clap::Args, Debug, Clone)]
@@ -211,6 +216,7 @@ struct ReconnectTarget {
     carrier_opts: CarrierArgs,
     server_pub: [u8; 32],
     verbose: bool,
+    status: Option<Arc<ClientStatus>>,
 }
 
 enum ResumeReply {
@@ -245,7 +251,7 @@ async fn wait_resume_reply(carrier: &mut dyn Carrier, deadline: Instant) -> Resu
 async fn reconnect_once(
     target: &ReconnectTarget,
     creds: &ResumeCreds,
-) -> Result<(Box<dyn Carrier>, Session, Option<Vec<u8>>, u32)> {
+) -> Result<(Box<dyn Carrier>, Session, Option<Vec<u8>>, u32, String)> {
     let verifier =
         IdentityVerifier::from_bytes(&target.server_pub).context("invalid server public key")?;
 
@@ -282,6 +288,7 @@ async fn reconnect_once(
                     Session::from_established(&established),
                     ticket,
                     sid,
+                    label,
                 ));
             }
             Ok(ResumeReply::Rejected) => {
@@ -311,6 +318,7 @@ async fn reconnect_once(
         Session::from_established(&established),
         ticket,
         sid,
+        label,
     ))
 }
 
@@ -324,16 +332,22 @@ async fn reconnect_supervisor(
         if event != NodeEvent::CarrierLost {
             continue;
         }
+        if let Some(status) = &target.status {
+            status.set_reconnecting("reconnecting");
+        }
         let mut delay = Duration::from_millis(200);
         loop {
             match reconnect_once(&target, &creds).await {
-                Ok((carrier, session, ticket, sid)) => {
+                Ok((carrier, session, ticket, sid, label)) => {
                     let next_creds = ResumeCreds {
                         session_id: sid,
                         ticket: ticket.unwrap_or_default(),
                     };
                     match node.replace_transport(carrier, session).await {
                         Ok(()) => {
+                            if let Some(status) = &target.status {
+                                status.set_reconnected(&label);
+                            }
                             creds = next_creds;
                             break;
                         }
@@ -706,6 +720,7 @@ pub async fn run_socks(
                 carrier_opts: opts.clone(),
                 server_pub,
                 verbose,
+                status: None,
             },
             node.clone(),
             event_rx,
@@ -767,52 +782,81 @@ async fn handle_socks_connection(
     Ok(())
 }
 
-/// Run a full L3/TUN client: raw IPv4 packets from the local TUN device are
-/// sent as ATP datagrams and replies are written back to the TUN.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_tun(
-    server_input: &str,
-    server_addr: SocketAddr,
-    opts: &CarrierArgs,
-    server_pub: [u8; 32],
-    address: &str,
-    peer: &str,
-    netmask: &str,
-    mtu: u16,
-    routes: &str,
-    no_config: bool,
-    verbose: bool,
-    l3_fec: Option<crate::node::L3FecConfig>,
+/// Everything needed to bring up an L3 tunnel over one carrier.
+#[derive(Clone, Debug)]
+pub struct L3Options {
+    pub server_input: String,
+    pub server_addr: SocketAddr,
+    pub carrier: CarrierArgs,
+    pub server_pub: [u8; 32],
+    pub local_ip: Ipv4Addr,
+    pub peer_ip: Ipv4Addr,
+    pub netmask: String,
+    pub mtu: u16,
+    pub routes: String,
+    /// Configure interface addresses and routes (desktop helper/CLI). When
+    /// false the device is already configured (Android VpnService).
+    pub configure: bool,
+    pub verbose: bool,
+    pub l3_fec: Option<L3FecConfig>,
+}
+
+/// Run an L3 tunnel over an already-opened TUN device.
+///
+/// Updates `status` (connecting → connected, live RTT, errors) and stops
+/// cleanly when `cancel` fires (or on Ctrl-C when `cancel` is `None`).
+pub async fn run_l3(
+    dev: TunDevice,
+    opts: &L3Options,
+    cancel: Option<watch::Receiver<bool>>,
+    status: Arc<ClientStatus>,
 ) -> Result<()> {
-    if !(opts.is_tls() || opts.is_media()) {
-        bail!("`atp tun` requires `--carrier tls` or `--carrier media`");
+    if !(opts.carrier.is_tls() || opts.carrier.is_media()) {
+        bail!("L3 tunnel requires `tls` or `media` carrier");
     }
-    let local_ip: std::net::Ipv4Addr = address
-        .parse()
-        .with_context(|| format!("invalid --address {address}"))?;
-    let peer_ip: std::net::Ipv4Addr = peer
-        .parse()
-        .with_context(|| format!("invalid --peer {peer}"))?;
-
-    // Open the TUN device first (fail fast if not root), but do NOT configure
-    // routes yet: carrier handshake must happen over the physical network.
-    let dev = crate::tun::open_tun()
-        .context("failed to open TUN device (run as root / administrator)")?;
     let ifname = dev.name().to_string();
+    status.set_connecting(&opts.carrier.carrier);
 
-    let conn = connect(server_input, server_addr, opts, server_pub).await?;
+    let conn = match connect(
+        &opts.server_input,
+        opts.server_addr,
+        &opts.carrier,
+        opts.server_pub,
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(e) => {
+            status.set_error(format!("{e:#}"));
+            return Err(e);
+        }
+    };
     print_connected(&conn);
 
     let mut added_routes: Vec<String> = Vec::new();
-    if !no_config {
-        crate::tun::configure_interface(&ifname, local_ip, Some(peer_ip), netmask, mtu)
-            .with_context(|| format!("failed to configure TUN interface {ifname}"))?;
-        if let SocketAddr::V4(v4) = server_addr {
-            crate::tun::ensure_server_bypass(*v4.ip()).context(
-                "cannot install a bypass route for the server; refusing to route the carrier into the tunnel",
-            )?;
+    if opts.configure {
+        if let Err(e) = crate::tun::configure_interface(
+            &ifname,
+            opts.local_ip,
+            Some(opts.peer_ip),
+            &opts.netmask,
+            opts.mtu,
+        ) {
+            let e = anyhow::Error::from(e)
+                .context(format!("failed to configure TUN interface {ifname}"));
+            status.set_error(format!("{e:#}"));
+            return Err(e);
         }
-        let routes_trimmed = routes.trim();
+        if let SocketAddr::V4(v4) = opts.server_addr {
+            if let Err(e) = crate::tun::ensure_server_bypass(*v4.ip()) {
+                let e = anyhow::Error::from(e).context(
+                    "cannot install a bypass route for the server; refusing to route the carrier into the tunnel",
+                );
+                status.set_error(format!("{e:#}"));
+                return Err(e);
+            }
+        }
+        let routes_trimmed = opts.routes.trim();
         if !routes_trimmed.eq_ignore_ascii_case("none") && !routes_trimmed.is_empty() {
             for cidr in routes_trimmed
                 .split(',')
@@ -823,14 +867,17 @@ pub async fn run_tun(
                     for done in &added_routes {
                         let _ = crate::tun::remove_route(&ifname, done);
                     }
-                    return Err(e)
-                        .with_context(|| format!("failed to add route {cidr} via {ifname}"));
+                    let e = anyhow::Error::from(e)
+                        .context(format!("failed to add route {cidr} via {ifname}"));
+                    status.set_error(format!("{e:#}"));
+                    return Err(e);
                 }
                 added_routes.push(cidr.to_string());
             }
         }
         println!(
-            "TUN {ifname} up: local {local_ip}, peer {peer_ip}, netmask {netmask}, mtu {mtu}, routes {routes}"
+            "TUN {ifname} up: local {}, peer {}, netmask {}, mtu {}, routes {}",
+            opts.local_ip, opts.peer_ip, opts.netmask, opts.mtu, opts.routes
         );
     } else {
         println!("TUN {ifname} opened (no-config mode)");
@@ -838,24 +885,27 @@ pub async fn run_tun(
 
     let session_id = conn.session_id;
     let ticket = conn.ticket.clone();
+    status.set_connected(&conn.label, conn.handshake_ms);
+
     let (tun_tx, tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (node, mut node_task) = Node::spawn(
         conn.carrier,
         conn.session,
         NodeRole::Client,
-        NodeConfig::client_l3(verbose, tun_tx)
-            .with_l3_fec(l3_fec)
+        NodeConfig::client_l3(opts.verbose, tun_tx)
+            .with_l3_fec(opts.l3_fec)
             .with_event_tx(event_tx),
     );
     if let Some(ticket) = ticket.filter(|t| !t.is_empty()) {
         spawn_reconnect(
             ReconnectTarget {
-                server_input: server_input.to_string(),
-                server_addr,
-                carrier_opts: opts.clone(),
-                server_pub,
-                verbose,
+                server_input: opts.server_input.clone(),
+                server_addr: opts.server_addr,
+                carrier_opts: opts.carrier.clone(),
+                server_pub: opts.server_pub,
+                verbose: opts.verbose,
+                status: Some(status.clone()),
             },
             node.clone(),
             event_rx,
@@ -873,39 +923,135 @@ pub async fn run_tun(
         }
     });
 
+    // Live tunnel RTT for the UI (encrypted ATP PING/PONG over the active carrier).
+    let ping_node = node.clone();
+    let ping_status = status.clone();
+    let ping_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        loop {
+            if ping_status.state() == crate::status::State::Connected {
+                if let Ok(ms) = ping_node.ping().await {
+                    ping_status.set_rtt(ms);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+
     println!("L3 tunnel active: press Ctrl-C to stop");
     let mut buf = vec![0u8; 65536];
+    let mut cancel = cancel;
+    let mut unexpected: Option<String> = None;
     let reason = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break "Ctrl-C",
-            _ = &mut node_task => break "node stopped",
+            _ = tokio::signal::ctrl_c(), if cancel.is_none() => break "Ctrl-C",
+            _ = async {
+                match cancel.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => break "stopped",
+            _ = &mut node_task => {
+                unexpected = Some("tunnel stopped unexpectedly".to_string());
+                break "node stopped";
+            }
             result = reader.read_packet(&mut buf) => match result {
-                Ok(0) => break "TUN closed",
+                Ok(0) => {
+                    unexpected = Some("TUN device closed".to_string());
+                    break "TUN closed";
+                }
                 Ok(n) => {
-                    if verbose {
+                    if opts.verbose {
                         eprintln!("tun: read {n} bytes");
                     }
+                    // The v1 L3 plane is IPv4-only; drop IPv6 packets (Android
+                    // routes ::/0 into the VPN to prevent leaks; apps fall back to v4).
+                    if n < 20 || (buf[0] >> 4) != 4 {
+                        continue;
+                    }
                     if node.send_ip(buf[..n].to_vec()).await.is_err() {
+                        unexpected = Some("tunnel node closed".to_string());
                         break "node closed";
                     }
                 }
                 Err(e) => {
                     eprintln!("TUN read error: {e}");
+                    unexpected = Some(format!("TUN read error: {e}"));
                     break "TUN error";
                 }
             }
         }
     };
     writer_task.abort();
-    if !no_config {
+    ping_task.abort();
+    if opts.configure {
         for cidr in &added_routes {
             if let Err(e) = crate::tun::remove_route(&ifname, cidr) {
-                if verbose {
+                if opts.verbose {
                     eprintln!("route cleanup {cidr} via {ifname}: {e}");
                 }
             }
         }
     }
     println!("tun stopped ({reason})");
-    Ok(())
+    match unexpected {
+        Some(msg) => {
+            status.set_error(msg.clone());
+            Err(anyhow!(msg))
+        }
+        None => {
+            status.set_disconnected();
+            Ok(())
+        }
+    }
+}
+
+/// Run a full L3/TUN client: raw IPv4 packets from the local TUN device are
+/// sent as ATP datagrams and replies are written back to the TUN.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tun(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+    address: &str,
+    peer: &str,
+    netmask: &str,
+    mtu: u16,
+    routes: &str,
+    no_config: bool,
+    verbose: bool,
+    l3_fec: Option<L3FecConfig>,
+) -> Result<()> {
+    if !(opts.is_tls() || opts.is_media()) {
+        bail!("`atp tun` requires `--carrier tls` or `--carrier media`");
+    }
+    let local_ip: Ipv4Addr = address
+        .parse()
+        .with_context(|| format!("invalid --address {address}"))?;
+    let peer_ip: Ipv4Addr = peer
+        .parse()
+        .with_context(|| format!("invalid --peer {peer}"))?;
+
+    // Open the TUN device first (fail fast if not root), but do NOT configure
+    // routes yet: carrier handshake must happen over the physical network.
+    let dev = crate::tun::open_tun()
+        .context("failed to open TUN device (run as root / administrator)")?;
+    let options = L3Options {
+        server_input: server_input.to_string(),
+        server_addr,
+        carrier: opts.clone(),
+        server_pub,
+        local_ip,
+        peer_ip,
+        netmask: netmask.to_string(),
+        mtu,
+        routes: routes.to_string(),
+        configure: !no_config,
+        verbose,
+        l3_fec,
+    };
+    run_l3(dev, &options, None, Arc::new(ClientStatus::new())).await
 }

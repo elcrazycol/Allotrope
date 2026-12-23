@@ -10,11 +10,7 @@
 //! * `bench`   — reliable stream upload benchmark (SACK/ARQ/NewReno).
 //! * `socks`   — local SOCKS5 proxy tunnelled through a TLS/WS exit node.
 
-mod client;
-mod node;
-mod proxy_proto;
-mod server;
-mod tun;
+use atp_cli::{client, helper, node, profile, server, tun};
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -56,6 +52,55 @@ enum Command {
     Socks(SocksArgs),
     /// Full L3 VPN client: route IPv4 traffic through a TUN device (requires root).
     Tun(TunArgs),
+    /// Generate a compact subscription key (`ATP1-...`) for desktop/mobile clients.
+    ProfileKey(ProfileKeyArgs),
+    /// Run the privileged desktop helper daemon (macOS menu-bar app backend).
+    Helper(HelperArgs),
+}
+
+#[derive(Args, Debug)]
+struct ProfileKeyArgs {
+    /// Server hostname used for TLS SNI and to connect (e.g. status.wtfchan.lol).
+    #[arg(long)]
+    host: String,
+    /// Server Ed25519 public key (hex, 32 bytes).
+    #[arg(long)]
+    pubkey: String,
+    #[arg(long, default_value = "Allotrope")]
+    name: String,
+    #[arg(long, default_value_t = 443)]
+    port: u16,
+    /// TLS SNI / certificate hostname (defaults to --host).
+    #[arg(long)]
+    sni: Option<String>,
+    /// Default carrier: `tls` or `media`.
+    #[arg(long, default_value = "tls")]
+    carrier: String,
+    #[arg(long, default_value = "/api/events")]
+    ws_path: String,
+    #[arg(long, default_value = "10.7.0.2")]
+    tls_address: String,
+    #[arg(long, default_value = "10.7.0.1")]
+    tls_peer: String,
+    #[arg(long, default_value = "voice")]
+    media_profile: String,
+    #[arg(long, default_value = "10.8.0.2")]
+    media_address: String,
+    #[arg(long, default_value = "10.8.0.1")]
+    media_peer: String,
+    #[arg(long, default_value = "255.255.255.0")]
+    netmask: String,
+    #[arg(long, default_value_t = 1280)]
+    mtu: u16,
+    #[arg(long, default_value = "4+1")]
+    fec: String,
+}
+
+#[derive(Args, Debug)]
+struct HelperArgs {
+    /// Unix socket path the menu-bar app connects to.
+    #[arg(long)]
+    socket: String,
 }
 
 #[derive(Args, Debug)]
@@ -396,5 +441,25 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Command::ProfileKey(args) => {
+            let mut p = profile::default_profile(&args.host, &args.pubkey);
+            p.name = args.name;
+            p.port = args.port;
+            p.carrier = args.carrier;
+            p.tls.sni = args.sni.unwrap_or_else(|| args.host.clone());
+            p.tls.path = args.ws_path;
+            p.tls.address = args.tls_address;
+            p.tls.peer = args.tls_peer;
+            p.media.media_profile = args.media_profile;
+            p.media.address = args.media_address;
+            p.media.peer = args.media_peer;
+            p.netmask = args.netmask;
+            p.mtu = args.mtu;
+            p.fec = args.fec;
+            let key = p.encode()?;
+            println!("{key}");
+            Ok(())
+        }
+        Command::Helper(args) => helper::run_helper(&args.socket).await,
     }
 }

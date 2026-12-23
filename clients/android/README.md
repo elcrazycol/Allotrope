@@ -1,0 +1,44 @@
+# Allotrope для Android
+
+Минимальный VPN-клиент: один переключатель, статус и пинг. Ничего лишнего.
+
+- **UI (`MainActivity.java`)**: тёмный экран, большой анимированный переключатель,
+  статус (`Отключено` / `Подключение…` / `Подключено` / `Ошибка`) и пинг в мс.
+  Первый запуск — экран ввода ключа подписки `ATP1-…`; ключ и выбор протокола
+  (`как в ключе` / `TLS` / `Media`) хранятся в `SharedPreferences`.
+- **`AtpVpnService`**: `VpnService` с TUN `10.7.0.2/24` (TLS) или `10.8.0.2/24`
+  (media), MTU из профиля, DNS `1.1.1.1`, маршруты `0.0.0.0/0` и `::/0`
+  (IPv6 перехватывается и отбрасывается, чтобы не было утечки); свой процесс
+  исключён из VPN (`addDisallowedApplication`), поэтому сокеты носителя идут
+  напрямую. Foreground notification, корректная остановка при `onRevoke`.
+- **Rust-ядро (`crates/atp-android`)**: JNI-обёртка над общим L3-клиентом
+  Allotrope (`run_l3`): OSH-рукопожатие, reconnect/0-RTT resume, L3 FEC 4+1,
+  живые замеры RTT через зашифрованные PING/PONG, статус для UI.
+
+## Сборка
+
+Нужны: Android SDK (platform 35, build-tools 36.1.0), NDK r27c, Rust-таргет
+`aarch64-linux-android`, JDK 17+.
+
+```bash
+rustup target add aarch64-linux-android
+./build.sh
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Скрипт сам собирает `libatp_android.so` через NDK и запускает Gradle wrapper
+(Gradle 9.6.0, AGP 9.5.3). Если NDK лежит не в `~/Library/Android/sdk/ndk/r27c`,
+задай `ANDROID_NDK_HOME`.
+
+## Проверка на эмуляторе
+
+```bash
+# AVD на образе android-35;aosp_atd;arm64-v8a (создан заранее)
+$ANDROID_HOME/emulator/emulator -avd atp_test -no-window -no-audio -gpu swiftshader_indirect &
+adb wait-for-device
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+# выдать appops для VPN (чтобы не нажимать диалог согласия вручную)
+adb shell appops set wtfchan.allotrope.android ACTIVATE_VPN allow
+# ключ подписки и протокол можно положить в prefs (или вставить в UI)
+adb shell am start -n wtfchan.allotrope.android/.MainActivity
+```

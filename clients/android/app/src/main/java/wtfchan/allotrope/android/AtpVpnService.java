@@ -1,0 +1,302 @@
+package wtfchan.allotrope.android;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+public class AtpVpnService extends VpnService {
+    public static final String ACTION_START = "wtfchan.allotrope.action.START";
+    public static final String ACTION_STOP = "wtfchan.allotrope.action.STOP";
+
+    private static final String TAG = "AtpVpnService";
+    private static final String CHANNEL_ID = "allotrope";
+    private static final int NOTIF_ID = 1;
+
+    private ParcelFileDescriptor tunFd;
+    private boolean running = false;
+    private Handler handler;
+    private String lastNotificationText = "";
+
+    private final Runnable poller = new Runnable() {
+        @Override
+        public void run() {
+            if (!running) {
+                return;
+            }
+            pollStatus();
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        handler = new Handler(Looper.getMainLooper());
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_STOP.equals(action)) {
+            stopVpnInternal(true);
+            return START_NOT_STICKY;
+        }
+        if (ACTION_START.equals(action)) {
+            startVpn();
+            return START_NOT_STICKY;
+        }
+        if (!running) {
+            stopSelf();
+        }
+        return START_NOT_STICKY;
+    }
+
+    private void startVpn() {
+        if (running) {
+            return;
+        }
+        SharedPreferences prefs = getSharedPreferences("atp", MODE_PRIVATE);
+        String key = prefs.getString("key", "");
+        String carrier = prefs.getString("carrier", "");
+        if (key == null || key.trim().isEmpty()) {
+            fail("Введите ключ подписки");
+            return;
+        }
+        ensureChannel();
+        showForeground("Подключение…");
+
+        ParcelFileDescriptor pendingFd = null;
+        try {
+            JSONObject desc = new JSONObject(AtpNative.describe(key, carrier));
+            if (!desc.optBoolean("ok", false)) {
+                fail(desc.optString("error", "Некорректный ключ подписки"));
+                return;
+            }
+            String address = desc.optString("address");
+            int mtu = desc.optInt("mtu", 1280);
+
+            Builder builder = new Builder();
+            builder.setSession("Allotrope");
+            builder.setMtu(mtu);
+            builder.addAddress(address, 24);
+            // Capture IPv6 too so it cannot leak around the IPv4 tunnel;
+            // the native side drops non-IPv4 packets and apps fall back to v4.
+            try {
+                builder.addAddress("fd00:1::1", 64);
+                builder.addRoute("::", 0);
+            } catch (Exception ignored) {
+            }
+            builder.addRoute("0.0.0.0", 0);
+            builder.addDnsServer("1.1.1.1");
+            // Keep the carrier sockets (same app process) outside the VPN.
+            try {
+                builder.addDisallowedApplication(getPackageName());
+            } catch (Exception ignored) {
+            }
+
+            pendingFd = builder.establish();
+            if (pendingFd == null) {
+                fail("Система не разрешила VPN");
+                return;
+            }
+            JSONObject result = new JSONObject(AtpNative.startSession(pendingFd.getFd(), key, carrier));
+            if (!result.optBoolean("ok", false)) {
+                fail(result.optString("error", "Не удалось запустить туннель"));
+                return;
+            }
+            tunFd = pendingFd;
+            pendingFd = null;
+            running = true;
+            VpnState.set("connecting", -1, -1, "");
+            handler.removeCallbacks(poller);
+            handler.postDelayed(poller, 350);
+        } catch (Exception e) {
+            Log.e(TAG, "startVpn failed", e);
+            fail("Ошибка запуска: " + e.getMessage());
+        } finally {
+            if (pendingFd != null) {
+                try {
+                    pendingFd.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void pollStatus() {
+        try {
+            JSONObject o = new JSONObject(AtpNative.statusJson());
+            String state = o.optString("state", "disconnected");
+            double rtt = o.isNull("rtt_ms") ? -1 : o.optDouble("rtt_ms", -1);
+            double handshake = o.isNull("handshake_ms") ? -1 : o.optDouble("handshake_ms", -1);
+            String message = o.optString("message", "");
+
+            if ("error".equals(state)) {
+                String error = message.isEmpty() ? "Ошибка подключения" : message;
+                running = false;
+                handler.removeCallbacks(poller);
+                AtpNative.stopSession();
+                closeTun();
+                stopForegroundSafe();
+                VpnState.set("error", -1, -1, error);
+                stopSelf();
+                return;
+            }
+            if ("disconnected".equals(state)) {
+                stopVpnInternal(true);
+                return;
+            }
+            VpnState.set(state, rtt, handshake, message);
+            if ("connected".equals(state)) {
+                updateNotification("Подключено");
+            } else {
+                updateNotification("Подключение…");
+            }
+            if (running) {
+                handler.removeCallbacks(poller);
+                handler.postDelayed(poller, 400);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "status poll failed", e);
+            fail("Внутренняя ошибка статуса");
+        }
+    }
+
+    private void fail(String message) {
+        running = false;
+        if (handler != null) {
+            handler.removeCallbacks(poller);
+        }
+        AtpNative.stopSession();
+        closeTun();
+        stopForegroundSafe();
+        VpnState.set("error", -1, -1, message);
+        stopSelf();
+    }
+
+    private void stopVpnInternal(boolean markDisconnected) {
+        running = false;
+        if (handler != null) {
+            handler.removeCallbacks(poller);
+        }
+        AtpNative.stopSession();
+        closeTun();
+        if (markDisconnected) {
+            VpnState.set("disconnected", -1, -1, "");
+        }
+        stopForegroundSafe();
+        stopSelf();
+    }
+
+    private void closeTun() {
+        if (tunFd != null) {
+            try {
+                tunFd.close();
+            } catch (Exception ignored) {
+            }
+            tunFd = null;
+        }
+    }
+
+    private void stopForegroundSafe() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void ensureChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm == null) {
+                return;
+            }
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID, "Allotrope", NotificationManager.IMPORTANCE_LOW);
+            channel.setShowBadge(false);
+            nm.createNotificationChannel(channel);
+        }
+    }
+
+    private Notification buildNotification(String text) {
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(
+                this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setContentTitle("Allotrope")
+                .setContentText(text)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_SERVICE);
+        return builder.build();
+    }
+
+    private void showForeground(String text) {
+        lastNotificationText = text;
+        Notification notification = buildNotification(text);
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, notification);
+        }
+    }
+
+    private void updateNotification(String text) {
+        if (text.equals(lastNotificationText)) {
+            return;
+        }
+        lastNotificationText = text;
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            nm.notify(NOTIF_ID, buildNotification(text));
+        }
+    }
+
+    @Override
+    public void onRevoke() {
+        stopVpnInternal(true);
+        super.onRevoke();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (running || tunFd != null) {
+            running = false;
+            if (handler != null) {
+                handler.removeCallbacks(poller);
+            }
+            AtpNative.stopSession();
+            closeTun();
+            if (VpnState.isActive()) {
+                VpnState.set("disconnected", -1, -1, "");
+            }
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return super.onBind(intent);
+    }
+}

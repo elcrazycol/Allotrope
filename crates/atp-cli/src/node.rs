@@ -268,6 +268,10 @@ pub enum NodeCmd {
     },
     /// Send one raw IP packet as an L3 datagram (TUN plan).
     SendIp(Vec<u8>),
+    /// Send an encrypted PING and resolve with the RTT in milliseconds.
+    Ping {
+        reply: oneshot::Sender<f64>,
+    },
     /// Swap the underlying carrier and install a resumed Session (same
     /// Session id, fresh keys) while keeping all streams/state alive.
     ReplaceTransport {
@@ -324,6 +328,19 @@ impl NodeHandle {
             .send(NodeCmd::LocalEof { sid })
             .await
             .map_err(|_| ())
+    }
+
+    /// Measure encrypted tunnel RTT with an ATP PING/PONG exchange.
+    pub async fn ping(&self) -> std::result::Result<f64, ()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(NodeCmd::Ping { reply: reply_tx })
+            .await
+            .map_err(|_| ())?;
+        match tokio::time::timeout(Duration::from_secs(4), reply_rx).await {
+            Ok(Ok(ms)) => Ok(ms),
+            _ => Err(()),
+        }
     }
 
     /// Send one raw IP packet through the tunnel (L3/TUN plan).
@@ -481,6 +498,7 @@ pub struct Node {
     last_rekey_at: Instant,
     keepalive_counter: u64,
     l3_offline_queue: Vec<Vec<u8>>,
+    pending_pings: HashMap<u64, (Instant, oneshot::Sender<f64>)>,
 }
 
 impl Node {
@@ -513,6 +531,7 @@ impl Node {
             last_rekey_at: Instant::now(),
             keepalive_counter: 1,
             l3_offline_queue: Vec::new(),
+            pending_pings: HashMap::new(),
         };
         let task = tokio::spawn(async move {
             let verbose = node.config.verbose;
@@ -574,6 +593,10 @@ impl Node {
             }
 
             let now = Instant::now();
+            if !self.pending_pings.is_empty() {
+                self.pending_pings
+                    .retain(|_, (started, _)| started.elapsed() < Duration::from_secs(5));
+            }
             if self.carrier.is_some() {
                 // Media/UDP carriers have no FIN: treat prolonged silence as a
                 // lost carrier so the reconnect supervisor can resume.
@@ -616,6 +639,7 @@ impl Node {
 
     fn on_carrier_lost(&mut self) {
         if self.carrier.take().is_some() {
+            self.pending_pings.clear();
             self.carrier_lost_at = Some(Instant::now());
             if let Some(tx) = &self.config.event_tx {
                 let _ = tx.send(NodeEvent::CarrierLost);
@@ -747,6 +771,21 @@ impl Node {
                     }
                 }
             }
+            NodeCmd::Ping { reply } => {
+                if self.carrier.is_none() {
+                    drop(reply);
+                    return Ok(());
+                }
+                let cookie = self.keepalive_counter;
+                self.keepalive_counter = self.keepalive_counter.wrapping_add(1);
+                let frame = self.session.seal_ping(&cookie.to_be_bytes())?;
+                let started = Instant::now();
+                self.pending_pings.insert(cookie, (started, reply));
+                self.send_frame(&frame).await?;
+                if self.carrier.is_none() {
+                    self.pending_pings.clear();
+                }
+            }
             NodeCmd::ReplaceTransport { carrier, session } => {
                 self.carrier = Some(carrier);
                 self.session = *session;
@@ -816,7 +855,14 @@ impl Node {
                         self.send_frame(&frame).await?;
                     }
                 }
-                Inbound::Pong(_) => {}
+                Inbound::Pong(cookie) => {
+                    if cookie.len() == 8 {
+                        let key = u64::from_be_bytes(cookie.as_slice().try_into().unwrap());
+                        if let Some((started, reply)) = self.pending_pings.remove(&key) {
+                            let _ = reply.send(started.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                }
                 Inbound::Ack(payload) => self.handle_ack(&payload).await?,
                 Inbound::Stream(payload) => self.handle_stream(&payload).await?,
                 Inbound::Control(payload) => self.handle_control(&payload).await?,
@@ -1180,6 +1226,10 @@ mod tests {
     );
 
     fn test_handshake() -> TestNodes {
+        test_handshake_with_drop(1)
+    }
+
+    fn test_handshake_with_drop(drop_frames: usize) -> TestNodes {
         let identity = IdentityKey::generate();
         let verifier = IdentityVerifier::from_bytes(&identity.public_bytes()).unwrap();
         let mut osh_server = OshServer::new(identity);
@@ -1191,7 +1241,7 @@ mod tests {
         let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
         let (client_l3_tx, client_l3_rx) = mpsc::unbounded_channel();
         let (server_l3_tx, server_l3_rx) = mpsc::unbounded_channel();
-        let drop = Arc::new(AtomicUsize::new(1));
+        let drop = Arc::new(AtomicUsize::new(drop_frames));
 
         let client_carrier = ChanCarrier {
             tx: c2s_tx,
@@ -1507,6 +1557,19 @@ mod tests {
         client_task.abort();
         server_task.abort();
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn node_ping_reports_encrypted_rtt() {
+        let (client_node, _server_node, client_task, server_task, _a, _b) =
+            test_handshake_with_drop(0);
+        let rtt = timeout(Duration::from_secs(2), client_node.ping())
+            .await
+            .expect("ping timeout")
+            .expect("ping failed");
+        assert!((0.0..1000.0).contains(&rtt), "unexpected rtt {rtt}");
+        client_task.abort();
+        server_task.abort();
     }
 
     #[test]

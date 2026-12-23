@@ -1,0 +1,156 @@
+import SwiftUI
+
+struct MenuBarView: View {
+    @ObservedObject var model: AppModel
+    var onSettings: () -> Void
+    var onQuit: () -> Void
+
+    private var statusColor: Color {
+        switch model.status.state {
+        case "connected": return .green
+        case "connecting": return .orange
+        case "error": return .red
+        default: return .secondary
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.profileName.isEmpty ? "Allotrope" : model.profileName)
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(model.busy && !model.isOn ? "Запуск…" : model.statusTitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(statusColor)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { model.isOn },
+                    set: { _ in model.toggle() }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.large)
+                .disabled(model.busy)
+            }
+
+            if model.status.state == "connected" {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    if let rtt = model.status.rtt_ms {
+                        Text("Пинг \(Int(rtt.rounded())) мс")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Измеряем пинг…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+
+            if let error = model.errorText, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            HStack {
+                Button(action: onSettings) {
+                    Label("Настройки…", systemImage: "gearshape")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.primary)
+                .keyboardShortcut(",", modifiers: .command)
+                Spacer()
+                Button(action: onQuit) {
+                    Label("Выйти", systemImage: "power")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .keyboardShortcut("q", modifiers: .command)
+            }
+            .font(.system(size: 12))
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: AppModel
+    @State private var keyDraft: String
+    @State private var carrierDraft: String
+    var onClose: () -> Void
+
+    init(model: AppModel, onClose: @escaping () -> Void) {
+        self.model = model
+        self.onClose = onClose
+        _keyDraft = State(initialValue: model.key)
+        _carrierDraft = State(initialValue: model.carrierChoice)
+    }
+
+    private var trimmedKey: String {
+        keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Ключ подписки")
+                .font(.system(size: 15, weight: .semibold))
+            Text("Вставь ключ вида ATP1-…, который выдаёт сервер Allotrope.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            TextEditor(text: $keyDraft)
+                .font(.system(size: 11, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .frame(height: 96)
+                .background(Color(nsColor: .textBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
+                )
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Протокол")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Picker("Протокол", selection: $carrierDraft) {
+                    Text("Как в ключе").tag("")
+                    Text("TLS / WebSocket").tag("tls")
+                    Text("Media (UDP)").tag("media")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            HStack {
+                Text("При следующем подключении")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Закрыть") { onClose() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Сохранить") {
+                    model.saveSettings(key: keyDraft, carrier: carrierDraft)
+                    onClose()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(trimmedKey.isEmpty)
+            }
+            .padding(.top, 4)
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+}

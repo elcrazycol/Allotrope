@@ -4,3 +4,11 @@ Cargo.lock.bak
 .DS_Store
 *.log
 *.pcap
+
+# client build artifacts
+/clients/macos/build/
+/clients/android/.gradle/
+/clients/android/build/
+/clients/android/app/build/
+/clients/android/local.properties
+/clients/android/app/src/main/jniLibs/

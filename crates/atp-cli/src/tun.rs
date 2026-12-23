@@ -74,6 +74,22 @@ pub struct TunWriter {
 }
 
 impl TunDevice {
+    /// Wrap an already-open raw-IP TUN descriptor (Android `VpnService` fd).
+    /// The descriptor is duplicated, so the caller keeps ownership of `fd`.
+    #[cfg(unix)]
+    pub fn from_fd(fd: libc::c_int, name: &str) -> io::Result<TunDevice> {
+        let dup = unsafe { libc::dup(fd) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = make_handle(dup)?;
+        Ok(TunDevice {
+            name: name.to_string(),
+            handle,
+            kind: TunKind::LinuxTun,
+        })
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

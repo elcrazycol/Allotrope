@@ -19,7 +19,7 @@
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
 | **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
 | **M4** Пул, auto-select, миграция | ⏳ |
-| **M5** TUN-клиенты Windows/macOS/Android | 🟡 частично: L3 data plane + FEC (`--l3-fec`), `atp tun` (macOS `utun`, Linux `/dev/net/tun`), exit `--tun-address`; Windows Wintun и Android VpnService — следующие |
+| **M5** TUN-клиенты Windows/macOS/Android | 🟡 macOS menu-bar клиент и Android VpnService-клиент готовы (`clients/macos`, `clients/android`), L3 data plane + FEC, `atp tun`; остался Windows Wintun |
 | **M6** QUIC/CDN/survival | ⏳ |
 
 ### M2: что именно сделано (и чего пока нет)
@@ -69,12 +69,17 @@
 - **FEC для L3-датаграмм** (полировка): `--l3-fec K+R[@flush_ms]` (по умолчанию `4+1`, `flush_ms=2`; `none` отключает) на `atp tun` и exit-сервере. `Node` батчит исходящие IP-пакеты в блоки K и шлёт R шардов чётности (`Session::seal_fec_block`), неполный блок сбрасывается таймером (одиночный пакет дублируется паритетом r=1); приёмная сторона восстанавливает потерянные шарды через Reed-Solomon. Тест с симуляцией потери первого шарда подтверждает доставку всех пакетов.
 - **Регрессия**: SOCKS5/ping/echo/bench без `--tun-address` работают как раньше.
 
+Клиенты (готовы в `clients/`):
+- **macOS** (`clients/macos`): минимальное menu-bar приложение. Ввод ключа подписки `ATP1-…` один раз, дальше — иконка в строке меню, поповер с переключателем, статусом/пингом, настройками и выходом. Привилегированный helper (`atp helper --socket …`, launchd-демон) ставится один раз через запрос пароля администратора, поднимает `utun`, bypass-маршрут до сервера, маршруты `0.0.0.0/1`+`128.0.0.0/1`, переключает DNS на 1.1.1.1 и IPv6 off с восстановлением при отключении. Поддерживает TLS и Media.
+- **Android** (`clients/android`): один экран с большим анимированным переключателем, статусом и пингом; ввод ключа на отдельном экране. `VpnService` + Rust JNI (`crates/atp-android`), TUN `10.7.0.2/24` или `10.8.0.2/24`, DNS 1.1.1.1, `0.0.0.0/0` + `::/0` (IPv6 дропается в native, без утечки), свой процесс исключён из VPN. Проверено на эмуляторе Android 15 (API 35): TLS и Media — ping ~48–50 мс, DNS/HTTP через туннель, `ifconfig.me` → IP сервера.
+- **`atp profile-key`**: генерация компактного ключа подписки; формат и клиенты описаны в `clients/README.md`.
+
 Ограничения M5-части:
-- **Windows Wintun и Android VpnService ещё не реализованы** (следующий шаг M5b); `atp tun` на этих ОС вернёт понятную ошибку.
-- Только IPv4 (IPv6-маршрутизация и dual-stack — позже); DNS не настраивается автоматически (используйте DNS-сервер, маршрутизируемый через туннель, например 1.1.1.1:53).
-- Forwarding/NAT на exit-хосте включаются вручную (см. ниже); маршруты, добавленные `atp tun`, автоматически не удаляются.
-- **FEC L3 работает только для `DATA_DGRAM`-потока; доп. дублирование критичных игровых пакетов (dual-path/dup) и адаптивный выбор K+R по потерям — позже.
-- Реальное создание `utun`/TUN в этой среде не запускалось (нет root): путь устройства проверен компиляцией и обработкой `EPERM`, а L3-плоскость — in-memory тестами `client Node ↔ server Node`; перед продакшеном нужен ручной прогон под root на macOS/Linux.
+- **Windows Wintun ещё не реализован** (следующий шаг); `atp tun` на Windows вернёт понятную ошибку.
+- Только IPv4 (IPv6-трафик отбрасывается/блокируется, чтобы не утекал мимо туннеля; dual-stack — позже).
+- Forwarding/NAT на exit-хосте включаются вручную (см. ниже); маршруты, добавленные `atp tun`/helper'ом, удаляются при выходе.
+- FEC L3 работает только для `DATA_DGRAM`-потока; доп. дублирование критичных игровых пакетов (dual-path/dup) и адаптивный выбор K+R по потерям — позже.
+- L3-плоскость проверена в Linux-netns на сервере и на Android-эмуляторе (TLS + Media); на реальном macOS-устройстве с root — при первом запуске приложения.
 
 ### Полировка ядра: надёжность и производительность
 
@@ -228,5 +233,5 @@ docs/
 ## Дальше
 
 - **Полировка (следующее):** адаптивный FEC/dup по потерям, 20-мс каденция и комфорт-шум медиа-профиля, IPv6/dual-stack, авто-DNS, CLI-интеграция 0-RTT early data, персистентный anti-replay тикетов.
-- **M5b:** Windows Wintun и Android `VpnService` (когда дойдут руки) + kill switch, авто-очистка маршрутов.
+- **M5b:** Windows Wintun + kill switch, автопереключение TLS ↔ Media по доступности/потерям, адаптивный FEC.
 - **M4:** пул серверов, карта сети, auto-select, dual-path/multi-carrier migration.
