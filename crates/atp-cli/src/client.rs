@@ -15,6 +15,7 @@ use atp_core::osh::OshClient;
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_ack_payload, StreamSender};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 use crate::node::{bridge_tcp_stream, Node, NodeConfig, NodeHandle, NodeRole};
 use crate::proxy_proto;
@@ -541,6 +542,108 @@ async fn handle_socks_connection(
                 eprintln!("socks: open {target:?} failed rep=0x{rep:02x}");
             }
         }
+    }
+    Ok(())
+}
+
+/// Run a full L3/TUN client: raw IPv4 packets from the local TUN device are
+/// sent as ATP datagrams and replies are written back to the TUN.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tun(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+    address: &str,
+    peer: &str,
+    netmask: &str,
+    mtu: u16,
+    routes: &str,
+    no_config: bool,
+    verbose: bool,
+) -> Result<()> {
+    if !(opts.is_tls() || opts.is_media()) {
+        bail!("`atp tun` requires `--carrier tls` or `--carrier media`");
+    }
+    let local_ip: std::net::Ipv4Addr = address
+        .parse()
+        .with_context(|| format!("invalid --address {address}"))?;
+    let peer_ip: std::net::Ipv4Addr = peer
+        .parse()
+        .with_context(|| format!("invalid --peer {peer}"))?;
+
+    let dev = crate::tun::open_tun()
+        .context("failed to open TUN device (run as root / administrator)")?;
+    let ifname = dev.name().to_string();
+    if !no_config {
+        crate::tun::configure_interface(&ifname, local_ip, Some(peer_ip), netmask, mtu)
+            .with_context(|| format!("failed to configure TUN interface {ifname}"))?;
+        if let SocketAddr::V4(v4) = server_addr {
+            crate::tun::ensure_server_bypass(*v4.ip());
+        }
+        let routes_trimmed = routes.trim();
+        if !routes_trimmed.eq_ignore_ascii_case("none") && !routes_trimmed.is_empty() {
+            for cidr in routes_trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                crate::tun::add_route(&ifname, cidr)
+                    .with_context(|| format!("failed to add route {cidr} via {ifname}"))?;
+            }
+        }
+        println!(
+            "TUN {ifname} up: local {local_ip}, peer {peer_ip}, netmask {netmask}, mtu {mtu}, routes {routes}"
+        );
+    } else {
+        println!("TUN {ifname} opened (no-config mode)");
+    }
+
+    let conn = connect(server_input, server_addr, opts, server_pub).await?;
+    print_connected(&conn);
+
+    let (tun_tx, tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (node, mut node_task) = Node::spawn(
+        conn.carrier,
+        conn.session,
+        NodeRole::Client,
+        NodeConfig::client_l3(verbose, tun_tx),
+    );
+    let (mut reader, mut writer) = dev.split();
+
+    let writer_task = tokio::spawn(async move {
+        let mut rx = tun_rx;
+        while let Some(packet) = rx.recv().await {
+            if writer.write_packet(&packet).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    println!("L3 tunnel active: press Ctrl-C to stop");
+    let mut buf = vec![0u8; 65536];
+    let reason = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break "Ctrl-C",
+            _ = &mut node_task => break "node stopped",
+            result = reader.read_packet(&mut buf) => match result {
+                Ok(0) => break "TUN closed",
+                Ok(n) => {
+                    if node.send_ip(buf[..n].to_vec()).await.is_err() {
+                        break "node closed";
+                    }
+                }
+                Err(e) => {
+                    eprintln!("TUN read error: {e}");
+                    break "TUN error";
+                }
+            }
+        }
+    };
+    writer_task.abort();
+    println!("tun stopped ({reason})");
+    if !no_config {
+        println!("note: routes added via {ifname} are not removed automatically");
     }
     Ok(())
 }

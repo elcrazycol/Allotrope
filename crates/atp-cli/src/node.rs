@@ -43,19 +43,26 @@ const TICK_MS: u64 = 5;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const BENCH_STREAM_ID: u32 = 1;
 
+/// Datagram flow id used by the L3 (TUN) forwarding plan.
+pub const L3_FLOW_ID: u32 = 0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeRole {
     Client,
     Server,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct NodeConfig {
     /// Echo received datagrams back (server-side `atp echo`).
     pub echo_datagrams: bool,
     /// Accept length-prefixed reliable uploads on stream 1 (server-side `atp bench`).
     pub bench_fallback: bool,
     pub verbose: bool,
+    /// Enable L3 forwarding: datagrams on [`L3_FLOW_ID`] go to `l3_out`;
+    /// `NodeHandle::send_ip` sends raw IP packets on that flow.
+    pub l3_enabled: bool,
+    pub l3_out: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 impl NodeConfig {
@@ -64,6 +71,8 @@ impl NodeConfig {
             echo_datagrams: false,
             bench_fallback: false,
             verbose,
+            l3_enabled: false,
+            l3_out: None,
         }
     }
 
@@ -72,6 +81,28 @@ impl NodeConfig {
             echo_datagrams: true,
             bench_fallback: true,
             verbose,
+            l3_enabled: false,
+            l3_out: None,
+        }
+    }
+
+    pub fn client_l3(verbose: bool, l3_out: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        Self {
+            echo_datagrams: false,
+            bench_fallback: false,
+            verbose,
+            l3_enabled: true,
+            l3_out: Some(l3_out),
+        }
+    }
+
+    pub fn server_l3(verbose: bool, l3_out: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        Self {
+            echo_datagrams: true,
+            bench_fallback: true,
+            verbose,
+            l3_enabled: true,
+            l3_out: Some(l3_out),
         }
     }
 }
@@ -101,6 +132,8 @@ pub enum NodeCmd {
     LocalEof {
         sid: u32,
     },
+    /// Send one raw IP packet as an L3 datagram (TUN plan).
+    SendIp(Vec<u8>),
 }
 
 /// Cloneable handle for opening streams and sending data through a node.
@@ -145,6 +178,14 @@ impl NodeHandle {
     pub async fn local_eof(&self, sid: u32) -> std::result::Result<(), ()> {
         self.cmd_tx
             .send(NodeCmd::LocalEof { sid })
+            .await
+            .map_err(|_| ())
+    }
+
+    /// Send one raw IP packet through the tunnel (L3/TUN plan).
+    pub async fn send_ip(&self, packet: Vec<u8>) -> std::result::Result<(), ()> {
+        self.cmd_tx
+            .send(NodeCmd::SendIp(packet))
             .await
             .map_err(|_| ())
     }
@@ -380,6 +421,12 @@ impl Node {
                 // The actual CTRL CLOSE is sent by `pump_outgoing` once all
                 // queued stream bytes have been transmitted and acknowledged.
             }
+            NodeCmd::SendIp(packet) => {
+                if self.config.l3_enabled {
+                    let frame = self.session.seal_datagram(L3_FLOW_ID, &packet)?;
+                    self.send_frame(&frame).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -403,7 +450,11 @@ impl Node {
                     self.send_frame(&frame).await?;
                 }
                 Inbound::Datagram { flow_id, payload } => {
-                    if self.config.echo_datagrams {
+                    if self.config.l3_enabled && flow_id == L3_FLOW_ID {
+                        if let Some(tx) = &self.config.l3_out {
+                            let _ = tx.send(payload);
+                        }
+                    } else if self.config.echo_datagrams {
                         let frame = self.session.seal_datagram(flow_id, &payload)?;
                         self.send_frame(&frame).await?;
                     }
@@ -637,5 +688,110 @@ pub async fn bridge_tcp_stream(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use atp_carriers::{unwrap, wrap};
+    use atp_core::crypto::{IdentityKey, IdentityVerifier};
+    use atp_core::osh::{OshClient, OshServer};
+    use tokio::time::timeout;
+
+    struct ChanCarrier {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    #[async_trait]
+    impl Carrier for ChanCarrier {
+        async fn send(&mut self, kind: u8, payload: &[u8]) -> std::io::Result<()> {
+            let _ = self.tx.send(wrap(kind, payload));
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+            match self.rx.recv().await {
+                Some(buf) => {
+                    let (kind, payload) = unwrap(&buf)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    Ok(Some((kind, payload.to_vec())))
+                }
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn fake_ipv4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = 20 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..].copy_from_slice(payload);
+        p
+    }
+
+    #[tokio::test]
+    async fn l3_datagrams_flow_between_client_and_server_nodes() {
+        let identity = IdentityKey::generate();
+        let verifier = IdentityVerifier::from_bytes(&identity.public_bytes()).unwrap();
+        let mut osh_server = OshServer::new(identity);
+        let osh_client = OshClient::start();
+        let (resp, server_est) = osh_server.respond(osh_client.init_bytes(), b"").unwrap();
+        let client_est = osh_client.finish(&resp, &verifier, b"").unwrap();
+
+        let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+        let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+
+        let (client_l3_tx, mut client_l3_rx) = mpsc::unbounded_channel();
+        let (server_l3_tx, mut server_l3_rx) = mpsc::unbounded_channel();
+
+        let client_carrier = ChanCarrier {
+            tx: c2s_tx,
+            rx: s2c_rx,
+        };
+        let server_carrier = ChanCarrier {
+            tx: s2c_tx,
+            rx: c2s_rx,
+        };
+        let (client_node, client_task) = Node::spawn(
+            Box::new(client_carrier),
+            Session::from_established(&client_est),
+            NodeRole::Client,
+            NodeConfig::client_l3(false, client_l3_tx),
+        );
+        let (server_node, server_task) = Node::spawn(
+            Box::new(server_carrier),
+            Session::from_established(&server_est),
+            NodeRole::Server,
+            NodeConfig::server_l3(false, server_l3_tx),
+        );
+
+        // Client TUN -> server exit TUN.
+        let up = fake_ipv4([10, 7, 0, 2], [93, 184, 216, 34], b"dns query");
+        client_node.send_ip(up.clone()).await.unwrap();
+        let got = timeout(Duration::from_secs(2), server_l3_rx.recv())
+            .await
+            .expect("server l3 timeout")
+            .expect("server l3 channel closed");
+        assert_eq!(got, up);
+
+        // Server exit TUN -> client TUN.
+        let down = fake_ipv4([93, 184, 216, 34], [10, 7, 0, 2], b"dns reply");
+        server_node.send_ip(down.clone()).await.unwrap();
+        let got = timeout(Duration::from_secs(2), client_l3_rx.recv())
+            .await
+            .expect("client l3 timeout")
+            .expect("client l3 channel closed");
+        assert_eq!(got, down);
+
+        client_task.abort();
+        server_task.abort();
     }
 }

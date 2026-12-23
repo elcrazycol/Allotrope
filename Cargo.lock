@@ -196,10 +196,12 @@ name = "atp-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "atp-carriers",
  "atp-core",
  "clap",
  "hex",
+ "libc",
  "tokio",
 ]
 

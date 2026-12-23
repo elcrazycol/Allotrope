@@ -14,9 +14,11 @@ mod client;
 mod node;
 mod proxy_proto;
 mod server;
+mod tun;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -50,8 +52,10 @@ enum Command {
     Echo(EchoArgs),
     /// Reliable stream upload benchmark (SACK ARQ + NewReno congestion control).
     Bench(BenchArgs),
-    /// Local SOCKS5 proxy (TCP CONNECT) tunnelled through a TLS/WS exit node.
+    /// Local SOCKS5 proxy (TCP CONNECT) tunnelled through a TLS/WS or media exit node.
     Socks(SocksArgs),
+    /// Full L3 VPN client: route IPv4 traffic through a TUN device (requires root).
+    Tun(TunArgs),
 }
 
 #[derive(Args, Debug)]
@@ -88,6 +92,48 @@ struct ServerArgs {
     /// WebSocket path used by tunnel clients and by the decoy site's own JS.
     #[arg(long, default_value = "/api/events")]
     ws_path: String,
+    /// Enable L3 exit forwarding: server-side TUN IPv4 address (e.g. 10.7.0.1).
+    /// Requires root and `--carrier tls` or `--carrier media`.
+    #[arg(long)]
+    tun_address: Option<String>,
+    /// Client tunnel IPv4 address (peer for macOS utun; clients are learned by
+    /// source IP on the exit router).
+    #[arg(long, default_value = "10.7.0.2")]
+    tun_peer: String,
+    /// Netmask for the exit TUN interface.
+    #[arg(long, default_value = "255.255.255.0")]
+    tun_netmask: String,
+    /// MTU for the exit TUN interface.
+    #[arg(long, default_value_t = 1280)]
+    tun_mtu: u16,
+}
+
+#[derive(Args, Debug)]
+struct TunArgs {
+    #[arg(long)]
+    server: String,
+    #[arg(long)]
+    pubkey: String,
+    /// Local tunnel IPv4 address.
+    #[arg(long, default_value = "10.7.0.2")]
+    address: String,
+    /// Peer (exit) tunnel IPv4 address.
+    #[arg(long, default_value = "10.7.0.1")]
+    peer: String,
+    #[arg(long, default_value = "255.255.255.0")]
+    netmask: String,
+    #[arg(long, default_value_t = 1280)]
+    mtu: u16,
+    /// Comma-separated CIDR routes to add via the tunnel, or `none`.
+    #[arg(long, default_value = "0.0.0.0/1,128.0.0.0/1")]
+    routes: String,
+    /// Open the TUN device only; skip interface/route configuration.
+    #[arg(long)]
+    no_config: bool,
+    #[arg(long)]
+    verbose: bool,
+    #[command(flatten)]
+    carrier: CarrierArgs,
 }
 
 #[derive(Args, Debug)]
@@ -208,7 +254,32 @@ async fn main() -> Result<()> {
                 Some(s) => Some(parse_hex32(s).context("invalid --seed")?),
                 None => None,
             };
-            match args.carrier.to_ascii_lowercase().as_str() {
+            let carrier = args.carrier.to_ascii_lowercase();
+            let exit_l3 = if let Some(addr_str) = args.tun_address.as_deref() {
+                if carrier == "udp" {
+                    bail!("--tun-address requires --carrier tls or media");
+                }
+                let local: Ipv4Addr = addr_str
+                    .parse()
+                    .with_context(|| format!("invalid --tun-address {addr_str}"))?;
+                let peer: Ipv4Addr = args
+                    .tun_peer
+                    .parse()
+                    .with_context(|| format!("invalid --tun-peer {}", args.tun_peer))?;
+                let exit = tun::ExitL3::start(local, Some(peer), &args.tun_netmask, args.tun_mtu)
+                    .context("failed to create exit TUN (run as root / administrator)")?;
+                println!(
+                    "exit TUN {} up: local {local}, peer {peer}, netmask {}, mtu {}",
+                    exit.ifname, args.tun_netmask, args.tun_mtu
+                );
+                println!(
+                    "enable IPv4 forwarding and NAT/masquerade for the tunnel subnet on this host (see README)"
+                );
+                Some(Arc::new(exit))
+            } else {
+                None
+            };
+            match carrier.as_str() {
                 "udp" => server::run_udp(&args.bind, seed, args.verbose).await,
                 "tls" => {
                     let cert = args.cert.ok_or_else(|| {
@@ -217,9 +288,18 @@ async fn main() -> Result<()> {
                     let key = args
                         .key
                         .ok_or_else(|| anyhow!("--key <key.pem> is required for --carrier tls"))?;
-                    server::run_tls(&args.bind, seed, args.verbose, cert, key, args.ws_path).await
+                    server::run_tls(
+                        &args.bind,
+                        seed,
+                        args.verbose,
+                        cert,
+                        key,
+                        args.ws_path,
+                        exit_l3,
+                    )
+                    .await
                 }
-                "media" => server::run_media(&args.bind, seed, args.verbose).await,
+                "media" => server::run_media(&args.bind, seed, args.verbose, exit_l3).await,
                 other => bail!("unknown --carrier {other:?}; expected `udp`, `tls` or `media`"),
             }
         }
@@ -271,6 +351,24 @@ async fn main() -> Result<()> {
                 &args.carrier,
                 pubkey,
                 &args.listen,
+                args.verbose,
+            )
+            .await
+        }
+        Command::Tun(args) => {
+            let server_addr = resolve_addr(&args.server).await?;
+            let pubkey = parse_hex32(&args.pubkey).context("invalid --pubkey")?;
+            client::run_tun(
+                &args.server,
+                server_addr,
+                &args.carrier,
+                pubkey,
+                &args.address,
+                &args.peer,
+                &args.netmask,
+                args.mtu,
+                &args.routes,
+                args.no_config,
                 args.verbose,
             )
             .await

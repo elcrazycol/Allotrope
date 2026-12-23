@@ -21,9 +21,10 @@ use atp_core::osh::OshServer;
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_stream_payload, StreamReceiver};
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::node::{Node, NodeConfig, NodeRole};
+use crate::tun::ExitL3;
 
 const RECV_BUF: usize = 65536;
 
@@ -294,6 +295,7 @@ pub async fn run_tls(
     cert: PathBuf,
     key: PathBuf,
     ws_path: String,
+    exit_l3: Option<Arc<ExitL3>>,
 ) -> Result<()> {
     let identity = load_or_generate_identity(seed);
     let pubkey = identity.public_bytes();
@@ -331,8 +333,9 @@ pub async fn run_tls(
     let osh = Arc::new(Mutex::new(OshServer::new(identity)));
     while let Some(ws) = listener.accept().await {
         let osh = osh.clone();
+        let exit_l3 = exit_l3.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_tls_connection(ws, osh, verbose).await {
+            if let Err(e) = handle_tls_connection(ws, osh, verbose, exit_l3).await {
                 if verbose {
                     eprintln!("tls session ended with error: {e:#}");
                 }
@@ -346,13 +349,19 @@ async fn handle_tls_connection(
     ws: TlsWsServerStream,
     osh: Arc<Mutex<OshServer>>,
     verbose: bool,
+    exit_l3: Option<Arc<ExitL3>>,
 ) -> Result<()> {
-    handle_carrier_session(Box::new(ws), osh, verbose).await
+    handle_carrier_session(Box::new(ws), osh, verbose, exit_l3).await
 }
 
 /// Run the DTLS 1.2 + SRTP media carrier (UDP): WebRTC-like transport with
 /// STUN decoy responses and SRTP-protected RTP payloads.
-pub async fn run_media(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Result<()> {
+pub async fn run_media(
+    bind: &str,
+    seed: Option<[u8; 32]>,
+    verbose: bool,
+    exit_l3: Option<Arc<ExitL3>>,
+) -> Result<()> {
     let identity = load_or_generate_identity(seed);
     let pubkey = identity.public_bytes();
 
@@ -376,11 +385,12 @@ pub async fn run_media(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Res
     let osh = Arc::new(Mutex::new(OshServer::new(identity)));
     while let Some(carrier) = listener.accept().await {
         let osh = osh.clone();
+        let exit_l3 = exit_l3.clone();
         if verbose {
             println!("media peer {}: DTLS-SRTP established", carrier.peer());
         }
         tokio::spawn(async move {
-            if let Err(e) = handle_carrier_session(Box::new(carrier), osh, verbose).await {
+            if let Err(e) = handle_carrier_session(Box::new(carrier), osh, verbose, exit_l3).await {
                 if verbose {
                     eprintln!("media session ended with error: {e:#}");
                 }
@@ -392,11 +402,12 @@ pub async fn run_media(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Res
 
 /// Common server-side handling for any established carrier: OSH responder,
 /// then the multiplexed [`Node`] runtime (ping/pong, echo, proxy streams,
-/// bench fallback).
+/// bench fallback, optional L3/TUN forwarding).
 async fn handle_carrier_session(
     mut carrier: Box<dyn Carrier>,
     osh: Arc<Mutex<OshServer>>,
     verbose: bool,
+    exit_l3: Option<Arc<ExitL3>>,
 ) -> Result<()> {
     let init = tokio::time::timeout(Duration::from_secs(10), carrier.recv())
         .await
@@ -425,12 +436,16 @@ async fn handle_carrier_session(
     }
 
     let session = Session::from_established(&established);
-    let (handle, task) = Node::spawn(
-        carrier,
-        session,
-        NodeRole::Server,
-        NodeConfig::server(verbose),
-    );
+    let (config, l3_rx) = if exit_l3.is_some() {
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        (NodeConfig::server_l3(verbose, tx), Some(rx))
+    } else {
+        (NodeConfig::server(verbose), None)
+    };
+    let (handle, task) = Node::spawn(carrier, session, NodeRole::Server, config);
+    if let (Some(exit), Some(rx)) = (&exit_l3, l3_rx) {
+        exit.attach_session(handle.clone(), rx);
+    }
     let _ = task.await;
     drop(handle);
     Ok(())

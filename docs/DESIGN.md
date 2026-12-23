@@ -1,4 +1,4 @@
-# Allotrope (ATP/1) — дизайн-документ v0.4
+# Allotrope (ATP/1) — дизайн-документ v0.5
 
 > **Инженерное имя (зафиксировано):** **Allotrope** — «вещество, существующее в нескольких структурных формах» (аллотропия: углерод → алмаз / графит / графен). Историческое рабочее имя — UTBP (Unkillable Tunnel Bridging Protocol).
 > **Протокол:** **ATP/1** (Allotrope Transport Protocol, version 1). CLI: `atp`.
@@ -9,7 +9,7 @@
 > * **multi-hop в v1 не входит**;
 > * пул серверов и auto-select — этап M4 после рабочего одиночного узла и носителей (архитектура под них заложена, но v1 их не требует).
 
-**Статус:** дизайн-док v0.4 (декабрь 2026); **M0–M3 (PoC) реализованы** — см. `README.md`, `crates/`. Следующие этапы — M5 (TUN-клиенты) и M4 (пул/авто-выбор), плюс полировка медиа-профиля M3.
+**Статус:** дизайн-док v0.5 (декабрь 2026); **M0–M3 (PoC) реализованы; M5 — частично** (L3-плоскость и TUN для macOS/Linux; Windows/Android — M5b). Следующие шаги — M5b (Wintun/VpnService), полировка M3/M5, M4 (пул/авто-выбор).
 **Область:** архитектура, протокол, криптография, маскировка, выбор пути, дорожная карта PoC.
 **Не область:** UI/UX, юридическая экспертиза.
 
@@ -623,6 +623,13 @@ UTBP/ (→ при переименовании: allotrope/)
 - Тесты: 54 (38 core + 12 carriers + 4 proxy/SOCKS); e2e loopback: DTLS-SRTP handshake ~0.5–0.7 мс, ping p50 ~0.28 мс, bench 64 MiB ≈ 35 MiB/s (~292 Мбит/с), STUN-ответ валиден, SOCKS5 поверх media — 200 КиБ побайтово и `example.com` 200.
 - Осознанно отложено в M3: полный ICE (только STUN-ответ), RTCP, renegotiation, DTLS 1.3, проверка DTLS-сертификата клиентом (аутентификация через OSH Ed25519), медиа-шейпинг (padding/размеры/20-мс каденция/комфорт-шум), пейсинг, поддержка реальных браузерных WebRTC-пиров, реальные DPI/ML-замеры.
 
+**Реализовано в M5 (частично: L3/TUN):**
+- L3-план в `Node`: сырые IPv4-пакеты как ATP-датаграммы на `L3_FLOW_ID = 0`; `NodeConfig::client_l3/server_l3`, `NodeHandle::send_ip`; in-memory тест `client Node ↔ server Node` подтверждает доставку в обе стороны.
+- `atp tun` (клиент, root): macOS `utun` через `SYSPROTO_CONTROL` (AF-заголовок 4 байта), Linux `/dev/net/tun` (`IFF_TUN|IFF_NO_PI`); настройка ifconfig/route (macOS) или ip (Linux); маршруты по умолчанию `0.0.0.0/1,128.0.0.0/1`, опции `--routes`, `--no-config`; best-effort bypass-маршрут для сервера.
+- Exit-узел: `atp server --tun-address ... --tun-peer ... --tun-netmask ... --tun-mtu ...` (только tls/media) создаёт TUN и `ExitL3`-хаб: пакеты клиента пишутся в TUN, ответы из TUN маршрутизируются в сессию по изученному source IP клиента; proxy/ping/bench работают параллельно.
+- Тесты: 59 (38 core + 12 carriers + 9 CLI: 4 proxy/SOCKS + 4 tun + 1 L3 Node); `atp tun`/`--tun-address` без root дают понятный `EPERM`.
+- Осознанно отложено: Windows Wintun и Android VpnService (M5b), IPv6/dual-stack, авто-настройка DNS, авто-удаление маршрутов, авто-NAT/forwarding на exit-хосте, FEC/пейсинг для L3, реальный прогон TUN под root.
+
 ---
 
 ## 10. Отличия от аналогов
@@ -687,11 +694,11 @@ UTBP/ (→ при переименовании: allotrope/)
 | **M2. TLS-носитель** | TLS 1.3 + WebSocket, decoy reverse proxy/сайт, dev-PKI `certgen` (плюс приём готовых ACME-PEM), SOCKS5-план и мультиплексированный node | ✅ PoC: браузер/curl ходит через SOCKS5; decoy-пробы 200/404; 49 тестов; e2e bench+proxy. Отложено: H2, браузерный ClientHello, авто-ACME, UDP ASSOCIATE |
 | **M3. Медиа-носитель** | DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка кадров, STUN decoy (Binding Success), UDP-мультиплексор, CLI `--carrier media` | ✅ PoC: ping/echo/bench/socks поверх DTLS-SRTP; STUN-проба валидна; 54 теста. Отложено: полный ICE/RTCP, медиа-шейпинг/пейсинг, DTLS 1.3, браузерные WebRTC-пиры |
 | **M4. Пул и выбор** | Дескриптор + подпись, карта сети, скоринг, детектор троттлинга, ATTACH/миграция, dual-path | T4/T5; клиент сам выбирает носитель в лабораторных сетях |
-| **M5. Клиенты** | TUN Windows (Wintun), macOS (utun), Android (VpnService); kill switch; split tunneling | Реальный полный VPN на трёх платформах; T9–T11 |
+| **M5. Клиенты** | L3-план (raw IP в ATP-датаграммах), `atp tun` (macOS utun / Linux TUN), exit-TUN `ExitL3`; далее Wintun/VpnService, split tunneling, kill switch, DNS | 🟡 частично: L3 data plane + TUN macOS/Linux + exit `--tun-address`; 59 тестов. Отложено: Windows Wintun, Android VpnService, IPv6, авто-маршруты/DNS/NAT, ручной прогон под root |
 | **M6. Расширение** | QUIC-носитель, CDN-носитель, game-носитель (эксперим.), survival-режим/Post | T9; каталог носителей работает из одного ядра |
 | **M7. Устойчивость** | Шейпинг/ML-оценка, ротация шаблонов, fuzzing, пентест протокола, замеры в реальных сетях РФ | Отчёт по T1–T11; план обновления покрытия |
 
-**Фактический статус (декабрь 2026):** M0 ✅, M1 ✅ (PoC), M2 ✅ (PoC TLS/WS + decoy + SOCKS5), M3 ✅ (PoC DTLS-SRTP media + STUN decoy); следующие — M5 (TUN-клиенты), M4 (пул/авто-выбор), полировка M3.
+**Фактический статус (декабрь 2026):** M0 ✅, M1 ✅, M2 ✅, M3 ✅ (PoC), M5 🟡 (L3/TUN macOS+Linux; Wintun/VpnService — M5b); следующие — M5b, полировка M3/M5, M4 (пул/авто-выбор).
 
 **MVP (self-hosted v1):** M1 + M2 + M5 (TLS-носитель + decoy, Windows/macOS/Android, один узел = ингресс + exit, без multi-hop и без обязательного пула). **Дифференциация:** M3 + M4 (медиа-носитель для игр, пул/миграция) → полиморфизм и auto-select. **Выживание:** M6.
 

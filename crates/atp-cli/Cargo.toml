@@ -15,4 +15,8 @@ atp-carriers.workspace = true
 atp-core.workspace = true
 clap.workspace = true
 hex.workspace = true
+libc.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
