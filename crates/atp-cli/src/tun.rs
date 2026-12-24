@@ -140,6 +140,7 @@ impl TunReader {
                             buf[..payload.len()].copy_from_slice(payload);
                             return Ok(payload.len());
                         }
+                        Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Ok(Err(e)) => return Err(e),
                         Err(_) => continue,
                     }
@@ -161,6 +162,7 @@ impl TunReader {
                 match res {
                     Ok(Ok(0)) => return Ok(0),
                     Ok(Ok(n)) => return Ok(n),
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Ok(Err(e)) => return Err(e),
                     Err(_) => continue,
                 }
@@ -203,6 +205,7 @@ impl TunWriter {
                 Ok(Ok(_)) => {
                     return Err(io::Error::new(io::ErrorKind::WriteZero, "short TUN write"));
                 }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => continue,
             }

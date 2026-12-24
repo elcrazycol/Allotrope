@@ -1382,9 +1382,22 @@ pub async fn run_l3_with_failover(
 
     let writer_task = tokio::spawn(async move {
         let mut rx = tun_rx;
+        let mut errors: u64 = 0;
         while let Some(packet) = rx.recv().await {
-            if writer.write_packet(&packet).await.is_err() {
-                break;
+            if let Err(e) = writer.write_packet(&packet).await {
+                // A single malformed/oversized packet or transient EINTR/EIO
+                // must never silently kill the TUN return path: log it and
+                // keep draining packets, otherwise apps lose connectivity
+                // while control-plane PING still works.
+                errors = errors.saturating_add(1);
+                if errors <= 5 || errors.is_multiple_of(200) {
+                    eprintln!(
+                        "TUN write error ({} bytes, {} total): {e}",
+                        packet.len(),
+                        errors
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
     });
@@ -1396,19 +1409,42 @@ pub async fn run_l3_with_failover(
     let ping_status = status.clone();
     let auto_ping = active.auto_ping;
     let ping_task = tokio::spawn(async move {
-        async fn measure_once(node: &NodeHandle, status: &ClientStatus) {
+        async fn measure_once(
+            node: &NodeHandle,
+            status: &ClientStatus,
+            auto_ping: bool,
+            consecutive_failures: &mut u32,
+        ) {
             if status.state() == crate::status::State::Connected {
                 match node.ping().await {
-                    Ok(ms) => status.set_rtt(ms),
-                    Err(_) => status.set_ping_failed(),
+                    Ok(ms) => {
+                        *consecutive_failures = 0;
+                        status.set_rtt(ms);
+                    }
+                    Err(_) => {
+                        status.set_ping_failed();
+                        if auto_ping {
+                            *consecutive_failures = consecutive_failures.saturating_add(1);
+                            if *consecutive_failures >= 2
+                                && status.state() == crate::status::State::Connected
+                            {
+                                // Dead session/carrier that hasn't tripped the
+                                // liveness timer yet: force a reconnect.
+                                *consecutive_failures = 0;
+                                status.request_reconnect();
+                            }
+                        }
+                    }
                 }
             } else {
+                *consecutive_failures = 0;
                 status.clear_ping_pending();
             }
         }
+        let mut failures = 0u32;
         if auto_ping {
             tokio::time::sleep(Duration::from_millis(350)).await;
-            measure_once(&ping_node, &ping_status).await;
+            measure_once(&ping_node, &ping_status, auto_ping, &mut failures).await;
         }
         loop {
             if auto_ping {
@@ -1419,7 +1455,29 @@ pub async fn run_l3_with_failover(
             } else {
                 ping_status.wait_ping_request().await;
             }
-            measure_once(&ping_node, &ping_status).await;
+            measure_once(&ping_node, &ping_status, auto_ping, &mut failures).await;
+        }
+    });
+
+    // Health watchdog for clients without automatic UI pings (Android): probe
+    // the active Node with an encrypted PING/PONG and force a reconnect (which
+    // can fail over to another server) if the session stops answering.
+    let health_node = node.clone();
+    let health_status = status.clone();
+    let health_task = tokio::spawn(async move {
+        if auto_ping {
+            return;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            if health_status.state() != crate::status::State::Connected {
+                continue;
+            }
+            if health_node.ping().await.is_err()
+                && health_status.state() == crate::status::State::Connected
+            {
+                health_status.request_reconnect();
+            }
         }
     });
 
@@ -1482,6 +1540,7 @@ pub async fn run_l3_with_failover(
     };
     writer_task.abort();
     ping_task.abort();
+    health_task.abort();
     reconnect_watch_task.abort();
     if active.configure {
         for cidr in &added_routes {

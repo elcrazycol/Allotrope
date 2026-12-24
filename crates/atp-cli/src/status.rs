@@ -160,7 +160,10 @@ impl ClientStatus {
     /// Ask the L3 runner to drop the current carrier and reconnect immediately
     /// (e.g. Android reported an underlying network handover).
     pub fn request_reconnect(&self) {
-        self.reconnect_notify.notify_one();
+        let connected = self.with(|s| s.state == State::Connected);
+        if connected {
+            self.reconnect_notify.notify_one();
+        }
     }
 
     /// Resolves when a front-end requests an immediate carrier reconnect.

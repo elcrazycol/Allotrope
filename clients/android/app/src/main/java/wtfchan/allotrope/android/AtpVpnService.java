@@ -5,7 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
@@ -40,11 +43,15 @@ public class AtpVpnService extends VpnService {
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private boolean networkCallbackRegistered = false;
+    private BroadcastReceiver wakeReceiver;
+    private boolean wakeReceiverRegistered = false;
     private volatile long networkArmedAt = 0;
+    private long lastPollElapsed = 0;
     private final Runnable networkReconnectRunnable = new Runnable() {
         @Override
         public void run() {
             if ("connected".equals(VpnState.state)) {
+                Log.i(TAG, "network/wake change: reconnecting carrier");
                 AtpNative.requestReconnect();
             }
         }
@@ -56,6 +63,17 @@ public class AtpVpnService extends VpnService {
             if (!running) {
                 return;
             }
+            long nowElapsed = SystemClock.elapsedRealtime();
+            if (lastPollElapsed > 0
+                    && nowElapsed - lastPollElapsed > 3000
+                    && "connected".equals(VpnState.state)) {
+                // The device slept (deep sleep pauses uptime timers, but
+                // elapsedRealtime includes it). The carrier may be half-open
+                // after wake even though the UI still says connected.
+                Log.i(TAG, "device resumed after sleep: reconnecting carrier");
+                AtpNative.requestReconnect();
+            }
+            lastPollElapsed = nowElapsed;
             pollStatus();
         }
     };
@@ -65,6 +83,38 @@ public class AtpVpnService extends VpnService {
         super.onCreate();
         handler = new Handler(Looper.getMainLooper());
         registerNetworkMonitor();
+        registerWakeReceiver();
+    }
+
+    private void registerWakeReceiver() {
+        try {
+            wakeReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) {
+                        return;
+                    }
+                    String action = intent.getAction();
+                    if (Intent.ACTION_USER_PRESENT.equals(action)
+                            || Intent.ACTION_SCREEN_ON.equals(action)) {
+                        // After Doze/deep sleep the carrier may be half-open
+                        // (NAT mapping gone) while the UI still says connected.
+                        // Reconnect proactively as soon as the phone wakes up.
+                        considerNetworkChange(null);
+                    }
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(wakeReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(wakeReceiver, filter);
+            }
+            wakeReceiverRegistered = true;
+        } catch (Exception ignored) {
+        }
     }
 
     private void registerNetworkMonitor() {
@@ -196,6 +246,7 @@ public class AtpVpnService extends VpnService {
             running = true;
             VpnState.set("connecting", -1, -1, "");
             notifyWidgetState();
+            lastPollElapsed = SystemClock.elapsedRealtime();
             handler.removeCallbacks(poller);
             handler.postDelayed(poller, 250);
         } catch (Exception e) {
@@ -380,6 +431,13 @@ public class AtpVpnService extends VpnService {
             } catch (Exception ignored) {
             }
             networkCallbackRegistered = false;
+        }
+        if (wakeReceiverRegistered && wakeReceiver != null) {
+            try {
+                unregisterReceiver(wakeReceiver);
+            } catch (Exception ignored) {
+            }
+            wakeReceiverRegistered = false;
         }
         if (running || tunFd != null) {
             running = false;
