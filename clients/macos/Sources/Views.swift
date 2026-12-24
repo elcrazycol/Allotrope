@@ -1,9 +1,14 @@
+import AppKit
 import SwiftUI
 
 struct MenuBarView: View {
     @ObservedObject var model: AppModel
     var onSettings: () -> Void
     var onQuit: () -> Void
+
+    private var logoImage: NSImage? {
+        Bundle.main.url(forResource: "logo", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+    }
 
     private var statusColor: Color {
         switch model.status.state {
@@ -16,7 +21,14 @@ struct MenuBarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                if let logo = logoImage {
+                    Image(nsImage: logo)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 26, height: 26)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(model.profileName.isEmpty ? "Allotrope" : model.profileName)
                         .font(.system(size: 14, weight: .semibold))

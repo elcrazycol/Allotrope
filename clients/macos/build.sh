@@ -20,6 +20,9 @@ swiftc -O -swift-version 5 \
     -o "$APP/Contents/MacOS/Allotrope"
 
 cp "$HERE/Resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$HERE/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$HERE/Resources/menubar.png" "$APP/Contents/Resources/menubar.png"
+cp "$ROOT/assets/logo/allotrope-logo-256.png" "$APP/Contents/Resources/logo.png"
 cp "$ROOT/target/release/atp" "$APP/Contents/Resources/atp"
 cp "$HERE/Resources/install-helper.sh" "$APP/Contents/Resources/install-helper.sh"
 chmod +x "$APP/Contents/MacOS/Allotrope" "$APP/Contents/Resources/atp" "$APP/Contents/Resources/install-helper.sh"

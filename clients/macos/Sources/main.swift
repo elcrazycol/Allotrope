@@ -14,8 +14,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "Allotrope")
-            button.image?.isTemplate = true
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -65,15 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func updateIcon() {
         guard let button = statusItem.button else { return }
-        let symbol: String
-        switch model.status.state {
-        case "connected":
-            symbol = "lock.shield.fill"
-        default:
-            symbol = "lock.shield"
-        }
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Allotrope")
+        let logo = Bundle.main.url(forResource: "menubar", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+        let image = logo ?? NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "Allotrope")
         image?.isTemplate = true
+        image?.size = NSSize(width: 18, height: 18)
         button.image = image
         button.toolTip = model.statusTitle
     }
