@@ -1,7 +1,8 @@
 package wtfchan.allotrope.android;
 
 import android.app.Activity;
-import android.content.res.ColorStateList;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -14,14 +15,15 @@ import android.os.Looper;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -37,12 +39,18 @@ public class MainActivity extends Activity {
     private static final int COLOR_SECONDARY = 0xFF8A94A6;
     private static final int COLOR_ACCENT = 0xFF4F8CFF;
     private static final int COLOR_ERROR = 0xFFFF6B6B;
+    private static final int COLOR_FIELD_BG = 0xFF111823;
+    private static final int COLOR_FIELD_STROKE = 0xFF1E293B;
+    private static final int COLOR_SEGMENT_SELECTED = 0xFF1F2A3A;
+
+    private static final String[] PROTOCOL_LABELS = {"Как в ключе", "TLS", "Media"};
+    private static final String[] PROTOCOL_VALUES = {"", "tls", "media"};
 
     private SharedPreferences prefs;
     private Handler handler;
 
     private LinearLayout mainScreen;
-    private ScrollView setupScreen;
+    private LinearLayout setupScreen;
     private ToggleView toggle;
     private TextView statusView;
     private TextView pingView;
@@ -50,7 +58,7 @@ public class MainActivity extends Activity {
     private TextView settingsButton;
 
     private EditText keyInput;
-    private RadioGroup protocolGroup;
+    private final TextView[] protocolViews = new TextView[3];
     private TextView setupError;
     private TextView cancelButton;
 
@@ -61,7 +69,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             updateUi();
-            handler.postDelayed(this, 250);
+            handler.postDelayed(this, 200);
         }
     };
 
@@ -99,18 +107,16 @@ public class MainActivity extends Activity {
         return Typeface.create("sans-serif-medium", Typeface.NORMAL);
     }
 
-    private float sp(float value) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value,
-                getResources().getDisplayMetrics());
-    }
-
-    private GradientDrawable rounded(int color, float radiusDp, int strokeColor, float strokeDp) {
+    private GradientDrawable rounded(int color, float radiusDp) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(color);
         drawable.setCornerRadius(dp(radiusDp));
-        if (strokeDp > 0) {
-            drawable.setStroke(dp(strokeDp), strokeColor);
-        }
+        return drawable;
+    }
+
+    private GradientDrawable rounded(int color, float radiusDp, int strokeColor) {
+        GradientDrawable drawable = rounded(color, radiusDp);
+        drawable.setStroke(dp(1), strokeColor);
         return drawable;
     }
 
@@ -120,23 +126,19 @@ public class MainActivity extends Activity {
         return params;
     }
 
+    private int rippleBackground() {
+        TypedValue value = new TypedValue();
+        getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, value, true);
+        return value.resourceId;
+    }
+
     private void buildMain(FrameLayout root) {
         mainScreen = new LinearLayout(this);
         mainScreen.setOrientation(LinearLayout.VERTICAL);
         mainScreen.setGravity(Gravity.CENTER);
 
-        TextView title = new TextView(this);
-        title.setText("ALLOTROPE");
-        title.setTextColor(COLOR_SECONDARY);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        title.setLetterSpacing(0.28f);
-        title.setTypeface(medium());
-        title.setGravity(Gravity.CENTER);
-        mainScreen.addView(title, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
         toggle = new ToggleView(this);
-        mainScreen.addView(toggle, lp(dp(168), dp(92), 26));
+        mainScreen.addView(toggle, new LinearLayout.LayoutParams(dp(168), dp(92)));
         toggle.setListener(checked -> {
             if (checked) {
                 beginConnect();
@@ -158,9 +160,14 @@ public class MainActivity extends Activity {
         pingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         pingView.setTypeface(Typeface.MONOSPACE);
         pingView.setGravity(Gravity.CENTER);
+        pingView.setPadding(dp(14), dp(9), dp(14), dp(9));
+        pingView.setBackgroundResource(rippleBackground());
+        pingView.setClickable(true);
+        pingView.setFocusable(true);
         pingView.setVisibility(View.GONE);
+        pingView.setOnClickListener(v -> requestPing());
         mainScreen.addView(pingView, lp(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 8));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 6));
 
         errorView = new TextView(this);
         errorView.setTextColor(COLOR_ERROR);
@@ -169,7 +176,7 @@ public class MainActivity extends Activity {
         errorView.setMaxWidth(dp(310));
         errorView.setVisibility(View.GONE);
         mainScreen.addView(errorView, lp(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 12));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 10));
 
         root.addView(mainScreen, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -183,6 +190,7 @@ public class MainActivity extends Activity {
         settingsButton.setPadding(dp(16), dp(12), dp(16), dp(12));
         settingsButton.setClickable(true);
         settingsButton.setFocusable(true);
+        settingsButton.setBackgroundResource(rippleBackground());
         settingsButton.setOnClickListener(v -> showSetup(true));
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -192,84 +200,141 @@ public class MainActivity extends Activity {
     }
 
     private void buildSetup(FrameLayout root) {
+        LinearLayout screen = new LinearLayout(this);
+        screen.setOrientation(LinearLayout.VERTICAL);
+        screen.setBackgroundColor(COLOR_BG);
+        screen.setPadding(dp(24), dp(12), dp(24), dp(20));
+        screen.setVisibility(View.GONE);
+
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(COLOR_BG);
-        scroll.setVisibility(View.GONE);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        screen.addView(scroll, scrollParams);
 
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setGravity(Gravity.CENTER_HORIZONTAL);
-        column.setPadding(dp(28), dp(72), dp(28), dp(32));
+        column.setPadding(0, dp(30), 0, dp(16));
 
-        TextView title = new TextView(this);
-        title.setText("Allotrope");
-        title.setTextColor(COLOR_TEXT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        title.setTypeface(medium());
-        title.setGravity(Gravity.CENTER);
-        column.addView(title, new LinearLayout.LayoutParams(
+        TextView keyLabel = new TextView(this);
+        keyLabel.setText("Ключ подписки");
+        keyLabel.setTextColor(COLOR_SECONDARY);
+        keyLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        keyLabel.setTypeface(medium());
+        column.addView(keyLabel, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        TextView subtitle = new TextView(this);
-        subtitle.setText("Ключ подписки");
-        subtitle.setTextColor(COLOR_SECONDARY);
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        column.addView(subtitle, lp(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 30));
+        LinearLayout keyRow = new LinearLayout(this);
+        keyRow.setOrientation(LinearLayout.HORIZONTAL);
+        keyRow.setGravity(Gravity.CENTER_VERTICAL);
+        keyRow.setBackground(rounded(COLOR_FIELD_BG, 14, COLOR_FIELD_STROKE));
+        keyRow.setPadding(dp(14), 0, dp(4), 0);
+        column.addView(keyRow, lp(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(54), 10));
 
         keyInput = new EditText(this);
         keyInput.setHint("ATP1-…");
         keyInput.setHintTextColor(0xFF4B5567);
         keyInput.setTextColor(COLOR_TEXT);
-        keyInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        keyInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         keyInput.setTypeface(Typeface.MONOSPACE);
         keyInput.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        keyInput.setGravity(Gravity.TOP | Gravity.START);
-        keyInput.setBackground(rounded(0xFF121924, 12, 0xFF243044, 1));
-        keyInput.setPadding(dp(14), dp(12), dp(14), dp(12));
-        keyInput.setMinHeight(dp(116));
-        keyInput.setHorizontallyScrolling(false);
-        keyInput.setSingleLine(false);
-        column.addView(keyInput, lp(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 10));
-
-        TextView protocolTitle = new TextView(this);
-        protocolTitle.setText("Протокол");
-        protocolTitle.setTextColor(COLOR_SECONDARY);
-        protocolTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        column.addView(protocolTitle, lp(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 22));
-
-        protocolGroup = new RadioGroup(this);
-        protocolGroup.setOrientation(RadioGroup.HORIZONTAL);
-        RadioGroup.LayoutParams rowParams = new RadioGroup.LayoutParams(
-                RadioGroup.LayoutParams.MATCH_PARENT, RadioGroup.LayoutParams.WRAP_CONTENT);
-        rowParams.topMargin = dp(6);
-        protocolGroup.setLayoutParams(rowParams);
-        addProtocolOption(protocolGroup, 101, "Как в ключе", true);
-        addProtocolOption(protocolGroup, 102, "TLS", false);
-        addProtocolOption(protocolGroup, 103, "Media", false);
-        protocolGroup.setOnCheckedChangeListener((group, checkedId) -> {
-            if (checkedId == 102) {
-                carrierChoice = "tls";
-            } else if (checkedId == 103) {
-                carrierChoice = "media";
-            } else {
-                carrierChoice = "";
+        keyInput.setSingleLine(true);
+        keyInput.setHorizontallyScrolling(true);
+        keyInput.setGravity(Gravity.CENTER_VERTICAL);
+        keyInput.setBackground(null);
+        keyInput.setPadding(0, 0, 0, 0);
+        keyInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        keyInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                saveSetup();
+                return true;
             }
+            return false;
         });
-        column.addView(protocolGroup);
+        LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        keyRow.addView(keyInput, inputParams);
+
+        ImageView pasteButton = new ImageView(this);
+        pasteButton.setImageResource(R.drawable.ic_clipboard);
+        pasteButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        pasteButton.setPadding(dp(11), dp(11), dp(11), dp(11));
+        pasteButton.setBackgroundResource(rippleBackground());
+        pasteButton.setClickable(true);
+        pasteButton.setFocusable(true);
+        pasteButton.setContentDescription("Вставить из буфера обмена");
+        pasteButton.setOnClickListener(v -> pasteFromClipboard());
+        keyRow.addView(pasteButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+        TextView protocolLabel = new TextView(this);
+        protocolLabel.setText("Протокол");
+        protocolLabel.setTextColor(COLOR_SECONDARY);
+        protocolLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        protocolLabel.setTypeface(medium());
+        column.addView(protocolLabel, lp(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 24));
+
+        LinearLayout protocolRow = new LinearLayout(this);
+        protocolRow.setOrientation(LinearLayout.HORIZONTAL);
+        protocolRow.setBackground(rounded(COLOR_FIELD_BG, 14, COLOR_FIELD_STROKE));
+        protocolRow.setPadding(dp(4), dp(4), dp(4), dp(4));
+        column.addView(protocolRow, lp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 8));
+
+        for (int i = 0; i < PROTOCOL_LABELS.length; i++) {
+            final String value = PROTOCOL_VALUES[i];
+            TextView option = new TextView(this);
+            option.setText(PROTOCOL_LABELS[i]);
+            option.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            option.setGravity(Gravity.CENTER);
+            option.setPadding(0, dp(10), 0, dp(10));
+            option.setClickable(true);
+            option.setFocusable(true);
+            option.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                selectProtocol(value);
+            });
+            LinearLayout.LayoutParams optionParams = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            protocolRow.addView(option, optionParams);
+            protocolViews[i] = option;
+        }
+
+        scroll.addView(column, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
         setupError = new TextView(this);
         setupError.setTextColor(COLOR_ERROR);
         setupError.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         setupError.setGravity(Gravity.CENTER);
         setupError.setVisibility(View.GONE);
-        column.addView(setupError, lp(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 14));
+        LinearLayout.LayoutParams errorParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        errorParams.bottomMargin = dp(10);
+        screen.addView(setupError, errorParams);
+
+        LinearLayout bottomRow = new LinearLayout(this);
+        bottomRow.setOrientation(LinearLayout.HORIZONTAL);
+        bottomRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        cancelButton = new TextView(this);
+        cancelButton.setText("Отмена");
+        cancelButton.setTextColor(COLOR_SECONDARY);
+        cancelButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        cancelButton.setGravity(Gravity.CENTER);
+        cancelButton.setPadding(dp(14), dp(14), dp(18), dp(14));
+        cancelButton.setClickable(true);
+        cancelButton.setFocusable(true);
+        cancelButton.setBackgroundResource(rippleBackground());
+        cancelButton.setOnClickListener(v -> showMain());
+        cancelButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cancelParams.rightMargin = dp(6);
+        bottomRow.addView(cancelButton, cancelParams);
 
         TextView saveButton = new TextView(this);
         saveButton.setText("Сохранить");
@@ -277,47 +342,57 @@ public class MainActivity extends Activity {
         saveButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         saveButton.setTypeface(medium());
         saveButton.setGravity(Gravity.CENTER);
-        saveButton.setPadding(0, dp(15), 0, dp(15));
-        saveButton.setBackground(rounded(COLOR_ACCENT, 14, 0, 0));
+        saveButton.setBackground(rounded(COLOR_ACCENT, 15));
         saveButton.setClickable(true);
         saveButton.setFocusable(true);
         saveButton.setOnClickListener(v -> saveSetup());
-        column.addView(saveButton, lp(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 18));
+        bottomRow.addView(saveButton, new LinearLayout.LayoutParams(
+                0, dp(52), 1f));
 
-        cancelButton = new TextView(this);
-        cancelButton.setText("Отмена");
-        cancelButton.setTextColor(COLOR_SECONDARY);
-        cancelButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        cancelButton.setGravity(Gravity.CENTER);
-        cancelButton.setPadding(dp(12), dp(14), dp(12), dp(14));
-        cancelButton.setClickable(true);
-        cancelButton.setOnClickListener(v -> showMain());
-        cancelButton.setVisibility(View.GONE);
-        column.addView(cancelButton, lp(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 8));
+        screen.addView(bottomRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        scroll.addView(column, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
-        root.addView(scroll, new FrameLayout.LayoutParams(
+        root.addView(screen, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        setupScreen = scroll;
+        setupScreen = screen;
     }
 
-    private void addProtocolOption(RadioGroup group, int id, String label, boolean checked) {
-        RadioButton button = new RadioButton(this);
-        button.setId(id);
-        button.setText(label);
-        button.setTextColor(COLOR_TEXT);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        button.setButtonTintList(ColorStateList.valueOf(COLOR_ACCENT));
-        button.setPadding(dp(4), dp(4), dp(4), dp(4));
-        RadioGroup.LayoutParams params = new RadioGroup.LayoutParams(
-                0, RadioGroup.LayoutParams.WRAP_CONTENT, 1f);
-        group.addView(button, params);
-        if (checked) {
-            group.check(id);
+    private void selectProtocol(String value) {
+        carrierChoice = value == null ? "" : value;
+        for (int i = 0; i < protocolViews.length; i++) {
+            TextView option = protocolViews[i];
+            boolean selected = PROTOCOL_VALUES[i].equals(carrierChoice);
+            option.setTextColor(selected ? COLOR_TEXT : COLOR_SECONDARY);
+            option.setTypeface(selected ? medium() : Typeface.create("sans-serif", Typeface.NORMAL));
+            if (selected) {
+                option.setBackground(rounded(COLOR_SEGMENT_SELECTED, 10));
+            } else {
+                option.setBackground(null);
+            }
         }
+    }
+
+    private void pasteFromClipboard() {
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null || !clipboard.hasPrimaryClip()) {
+            showSetupError("Буфер обмена пуст");
+            return;
+        }
+        ClipData clip = clipboard.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            showSetupError("Буфер обмена пуст");
+            return;
+        }
+        CharSequence text = clip.getItemAt(0).coerceToText(this);
+        String value = text == null ? "" : text.toString().trim();
+        if (value.isEmpty()) {
+            showSetupError("Буфер обмена пуст");
+            return;
+        }
+        keyInput.setText(value);
+        keyInput.setSelection(0);
+        setupError.setVisibility(View.GONE);
+        keyInput.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
     }
 
     private String storedKey() {
@@ -336,23 +411,9 @@ public class MainActivity extends Activity {
         setupError.setVisibility(View.GONE);
         cancelButton.setVisibility(editing ? View.VISIBLE : View.GONE);
         String key = storedKey();
-        if (!key.isEmpty()) {
-            keyInput.setText(key);
-            keyInput.setSelection(key.length());
-        } else {
-            keyInput.setText("");
-        }
-        String carrier = storedCarrier();
-        if ("tls".equals(carrier)) {
-            protocolGroup.check(102);
-            carrierChoice = "tls";
-        } else if ("media".equals(carrier)) {
-            protocolGroup.check(103);
-            carrierChoice = "media";
-        } else {
-            protocolGroup.check(101);
-            carrierChoice = "";
-        }
+        keyInput.setText(key);
+        keyInput.setSelection(0);
+        selectProtocol(storedCarrier());
     }
 
     private void showMain() {
@@ -393,10 +454,8 @@ public class MainActivity extends Activity {
                 .apply();
         if (VpnState.isActive()) {
             sendStopIntent();
-            VpnState.set("disconnected", -1, -1, "");
-        } else {
-            VpnState.set("disconnected", -1, -1, "");
         }
+        VpnState.set("disconnected", -1, -1, "");
         showMain();
     }
 
@@ -442,6 +501,16 @@ public class MainActivity extends Activity {
     private void stopVpn() {
         toggle.setChecked(false);
         sendStopIntent();
+    }
+
+    private void requestPing() {
+        if (!"connected".equals(VpnState.state) || VpnState.pingPending) {
+            return;
+        }
+        VpnState.pingPending = true;
+        AtpNative.requestPing();
+        pingView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        updateUi();
     }
 
     @Override
@@ -491,10 +560,12 @@ public class MainActivity extends Activity {
         if ("connected".equals(state)) {
             statusView.setText("Подключено");
             pingView.setVisibility(View.VISIBLE);
-            if (VpnState.rttMs > 0) {
+            if (VpnState.pingPending) {
+                pingView.setText("Пинг…");
+            } else if (VpnState.rttMs > 0) {
                 pingView.setText(String.format(Locale.US, "Пинг %.0f мс", VpnState.rttMs));
             } else {
-                pingView.setText("Пинг —");
+                pingView.setText("Пинг — нажми");
             }
             errorView.setVisibility(View.GONE);
         } else if ("connecting".equals(state)) {
@@ -504,8 +575,7 @@ public class MainActivity extends Activity {
             } else {
                 statusView.setText("Подключение…");
             }
-            pingView.setVisibility(View.VISIBLE);
-            pingView.setText("Пинг —");
+            pingView.setVisibility(View.GONE);
             errorView.setVisibility(View.GONE);
         } else if ("error".equals(state)) {
             statusView.setText("Ошибка");

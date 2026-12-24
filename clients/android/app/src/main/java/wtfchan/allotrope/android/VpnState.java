@@ -5,6 +5,7 @@ final class VpnState {
     static volatile String state = "disconnected"; // disconnected | connecting | connected | error
     static volatile double rttMs = -1;
     static volatile double handshakeMs = -1;
+    static volatile boolean pingPending = false;
     static volatile String message = "";
 
     private VpnState() {}
@@ -13,6 +14,7 @@ final class VpnState {
         VpnState.state = state;
         VpnState.rttMs = rttMs;
         VpnState.handshakeMs = handshakeMs;
+        VpnState.pingPending = false;
         VpnState.message = message == null ? "" : message;
     }
 

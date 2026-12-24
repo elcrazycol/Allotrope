@@ -797,6 +797,9 @@ pub struct L3Options {
     /// Configure interface addresses and routes (desktop helper/CLI). When
     /// false the device is already configured (Android VpnService).
     pub configure: bool,
+    /// Automatically measure RTT every 2 s (desktop). When false, pings run
+    /// only when `ClientStatus::request_ping()` is called (Android).
+    pub auto_ping: bool,
     pub verbose: bool,
     pub l3_fec: Option<L3FecConfig>,
 }
@@ -923,18 +926,37 @@ pub async fn run_l3(
         }
     });
 
-    // Live tunnel RTT for the UI (encrypted ATP PING/PONG over the active carrier).
+    // Tunnel RTT for the UI (encrypted ATP PING/PONG over the active carrier):
+    // either periodic (desktop) or on demand via `ClientStatus::request_ping`
+    // (Android shows the ping only after the user taps the label).
     let ping_node = node.clone();
     let ping_status = status.clone();
+    let auto_ping = opts.auto_ping;
     let ping_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        loop {
-            if ping_status.state() == crate::status::State::Connected {
-                if let Ok(ms) = ping_node.ping().await {
-                    ping_status.set_rtt(ms);
+        async fn measure_once(node: &NodeHandle, status: &ClientStatus) {
+            if status.state() == crate::status::State::Connected {
+                match node.ping().await {
+                    Ok(ms) => status.set_rtt(ms),
+                    Err(_) => status.set_ping_failed(),
                 }
+            } else {
+                status.clear_ping_pending();
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if auto_ping {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            measure_once(&ping_node, &ping_status).await;
+        }
+        loop {
+            if auto_ping {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = ping_status.wait_ping_request() => {}
+                }
+            } else {
+                ping_status.wait_ping_request().await;
+            }
+            measure_once(&ping_node, &ping_status).await;
         }
     });
 
@@ -1050,6 +1072,7 @@ pub async fn run_tun(
         mtu,
         routes: routes.to_string(),
         configure: !no_config,
+        auto_ping: true,
         verbose,
         l3_fec,
     };

@@ -192,6 +192,7 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
         mtu: l3.mtu,
         routes: "0.0.0.0/1,128.0.0.0/1".to_string(),
         configure: true,
+        auto_ping: true,
         verbose: false,
         l3_fec: fec,
     };

@@ -34,6 +34,8 @@ pub struct StatusSnapshot {
     pub carrier: String,
     pub handshake_ms: Option<f64>,
     pub rtt_ms: Option<f64>,
+    /// True while a requested on-demand RTT measurement is in flight.
+    pub ping_pending: bool,
     pub uptime_secs: u64,
     pub message: String,
 }
@@ -43,12 +45,14 @@ struct Inner {
     carrier: String,
     handshake_ms: Option<f64>,
     rtt_ms: Option<f64>,
+    ping_pending: bool,
     connected_at: Option<Instant>,
     message: String,
 }
 
 pub struct ClientStatus {
     inner: Mutex<Inner>,
+    ping_notify: tokio::sync::Notify,
 }
 
 impl Default for ClientStatus {
@@ -65,9 +69,11 @@ impl ClientStatus {
                 carrier: String::new(),
                 handshake_ms: None,
                 rtt_ms: None,
+                ping_pending: false,
                 connected_at: None,
                 message: String::new(),
             }),
+            ping_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -82,6 +88,7 @@ impl ClientStatus {
             s.carrier = carrier.to_string();
             s.handshake_ms = None;
             s.rtt_ms = None;
+            s.ping_pending = false;
             s.connected_at = None;
             s.message.clear();
         });
@@ -93,13 +100,40 @@ impl ClientStatus {
             s.carrier = carrier.to_string();
             s.handshake_ms = Some(handshake_ms);
             s.rtt_ms = None;
+            s.ping_pending = false;
             s.connected_at = Some(Instant::now());
             s.message.clear();
         });
     }
 
     pub fn set_rtt(&self, rtt_ms: f64) {
-        self.with(|s| s.rtt_ms = Some(rtt_ms));
+        self.with(|s| {
+            s.rtt_ms = Some(rtt_ms);
+            s.ping_pending = false;
+        });
+    }
+
+    /// Finish an on-demand ping that did not receive a PONG.
+    pub fn set_ping_failed(&self) {
+        self.with(|s| {
+            s.rtt_ms = None;
+            s.ping_pending = false;
+        });
+    }
+
+    pub fn clear_ping_pending(&self) {
+        self.with(|s| s.ping_pending = false);
+    }
+
+    /// Ask the L3 runner to perform one encrypted PING/PONG measurement.
+    pub fn request_ping(&self) {
+        self.with(|s| s.ping_pending = true);
+        self.ping_notify.notify_one();
+    }
+
+    /// Resolves when a front-end requests an on-demand ping.
+    pub async fn wait_ping_request(&self) {
+        self.ping_notify.notified().await;
     }
 
     /// Note that a resumed carrier was attached after a transient outage.
@@ -107,6 +141,7 @@ impl ClientStatus {
         self.with(|s| {
             s.state = State::Connected;
             s.carrier = carrier.to_string();
+            s.ping_pending = false;
             if s.connected_at.is_none() {
                 s.connected_at = Some(Instant::now());
             }
@@ -118,6 +153,7 @@ impl ClientStatus {
         self.with(|s| {
             s.state = State::Connecting;
             s.rtt_ms = None;
+            s.ping_pending = false;
             s.message = message.to_string();
         });
     }
@@ -126,6 +162,7 @@ impl ClientStatus {
         self.with(|s| {
             s.state = State::Error;
             s.rtt_ms = None;
+            s.ping_pending = false;
             s.connected_at = None;
             s.message = message.into();
         });
@@ -135,6 +172,7 @@ impl ClientStatus {
         self.with(|s| {
             s.state = State::Disconnected;
             s.rtt_ms = None;
+            s.ping_pending = false;
             s.connected_at = None;
             s.message.clear();
         });
@@ -150,6 +188,7 @@ impl ClientStatus {
             carrier: s.carrier.clone(),
             handshake_ms: s.handshake_ms,
             rtt_ms: s.rtt_ms,
+            ping_pending: s.ping_pending,
             uptime_secs: s.connected_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
             message: s.message.clone(),
         })

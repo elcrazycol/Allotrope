@@ -122,7 +122,7 @@ public class AtpVpnService extends VpnService {
             running = true;
             VpnState.set("connecting", -1, -1, "");
             handler.removeCallbacks(poller);
-            handler.postDelayed(poller, 350);
+            handler.postDelayed(poller, 250);
         } catch (Exception e) {
             Log.e(TAG, "startVpn failed", e);
             fail("Ошибка запуска: " + e.getMessage());
@@ -161,13 +161,14 @@ public class AtpVpnService extends VpnService {
             }
             VpnState.set(state, rtt, handshake, message);
             if ("connected".equals(state)) {
+                VpnState.pingPending = o.optBoolean("ping_pending", false);
                 updateNotification("Подключено");
             } else {
                 updateNotification("Подключение…");
             }
             if (running) {
                 handler.removeCallbacks(poller);
-                handler.postDelayed(poller, 400);
+                handler.postDelayed(poller, 250);
             }
         } catch (Exception e) {
             Log.e(TAG, "status poll failed", e);

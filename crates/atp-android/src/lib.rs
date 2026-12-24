@@ -69,7 +69,7 @@ fn status_json() -> String {
     match slot.as_ref() {
         Some(current) => serde_json::to_string(&current.status.snapshot())
             .unwrap_or_else(|_| "{\"state\":\"disconnected\"}".to_string()),
-        None => "{\"state\":\"disconnected\",\"carrier\":\"\",\"handshake_ms\":null,\"rtt_ms\":null,\"uptime_secs\":0,\"message\":\"\"}".to_string(),
+        None => "{\"state\":\"disconnected\",\"carrier\":\"\",\"handshake_ms\":null,\"rtt_ms\":null,\"ping_pending\":false,\"uptime_secs\":0,\"message\":\"\"}".to_string(),
     }
 }
 
@@ -120,6 +120,7 @@ fn start_session(fd: jint, key: &str, carrier: Option<&str>) -> Result<(), Strin
         mtu: l3.mtu,
         routes: "none".to_string(),
         configure: false,
+        auto_ping: false,
         verbose: false,
         l3_fec: fec,
     };
@@ -247,6 +248,19 @@ pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_statusJson(
         Err(_) => json!({"state": "error", "message": "native panic"}).to_string(),
     };
     jstring(&mut env, json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_requestPing(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        let slot = current_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = slot.as_ref() {
+            current.status.request_ping();
+        }
+    });
 }
 
 #[no_mangle]
