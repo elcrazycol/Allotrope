@@ -49,6 +49,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Keep target/ and Gradle caches between releases on the self-hosted Mac.
+          clean: false
 
       - name: Build universal app and DMG
         run: |
@@ -70,6 +73,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Reuse Rust target/ and Gradle build cache for fast incremental releases.
+          clean: false
 
       - name: Build Android APK
         run: |
