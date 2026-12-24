@@ -270,10 +270,10 @@ mod tests {
     #[test]
     fn parses_urls() {
         assert_eq!(
-            parse_url("https://status.wtfchan.lol/sub/abc").unwrap(),
+            parse_url("https://status.example.com/sub/abc").unwrap(),
             (
                 "https".to_string(),
-                "status.wtfchan.lol".to_string(),
+                "status.example.com".to_string(),
                 443,
                 "/sub/abc".to_string()
             )

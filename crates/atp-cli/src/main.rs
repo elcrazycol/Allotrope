@@ -66,7 +66,7 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct ProfileKeyArgs {
-    /// Server hostname used for TLS SNI and to connect (e.g. status.wtfchan.lol).
+    /// Server hostname used for TLS SNI and to connect (e.g. status.example.com).
     #[arg(long)]
     host: String,
     /// Server Ed25519 public key (hex, 32 bytes).

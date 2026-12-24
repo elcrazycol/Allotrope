@@ -10,7 +10,7 @@ media-носителей, адреса L3-туннеля, MTU и FEC. Ключ �
 ```bash
 cargo build --release -p atp-cli
 ./target/release/atp profile-key \
-  --host status.wtfchan.lol \
+  --host vpn.example.com \
   --pubkey <PUBKEY> \
   --name Allotrope
 ```
