@@ -190,7 +190,7 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 info "Installing base packages (apt)..."
 apt-get update -qq
-PKGS=(ca-certificates curl iproute2 iptables openssl)
+PKGS=(ca-certificates curl iproute2 iptables openssl procps)
 if [ -n "$DOMAIN" ]; then PKGS+=(certbot); fi
 apt-get install -y -qq --no-install-recommends "${PKGS[@]}" >/dev/null
 ok "Base packages installed"
@@ -246,10 +246,16 @@ install_binary() {
     grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
   fi
 
-  rm -rf /opt/allotrope/src
   mkdir -p /opt/allotrope
-  info "Downloading source (${REPO}@${BRANCH})..."
-  git clone --quiet --depth 1 --branch "$BRANCH" "https://github.com/${REPO}.git" /opt/allotrope/src
+  if [ -d /opt/allotrope/src/.git ]; then
+    info "Updating source (${REPO}@${BRANCH})..."
+    git -C /opt/allotrope/src fetch --quiet --depth 1 origin "$BRANCH"
+    git -C /opt/allotrope/src checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+    git -C /opt/allotrope/src reset --quiet --hard "origin/$BRANCH"
+  else
+    info "Downloading source (${REPO}@${BRANCH})..."
+    git clone --quiet --depth 1 --branch "$BRANCH" "https://github.com/${REPO}.git" /opt/allotrope/src
+  fi
   info "Building atp (release, this is the slow part)..."
   (cd /opt/allotrope/src && CARGO_BUILD_JOBS=1 cargo build --release --locked -p atp-cli --bin atp)
   install -m 0755 /opt/allotrope/src/target/release/atp "$BIN"
