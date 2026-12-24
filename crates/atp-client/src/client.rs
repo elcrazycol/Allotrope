@@ -19,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use atp_node::auth::{AuthFail, AuthOk, AuthRequest};
 use atp_node::node::{
     bridge_tcp_stream, L3FecConfig, Node, NodeConfig, NodeEvent, NodeHandle, NodeRole,
 };
@@ -100,13 +101,89 @@ async fn make_carrier(
     }
 }
 
-struct Conn {
+/// Per-key user credentials sent encrypted immediately after OSH handshake.
+#[derive(Clone, Debug)]
+pub struct ConnectAuth {
+    pub token: String,
+    /// Tunnel IP requested on reconnect (None for a fresh session).
+    pub requested_ip: Option<Ipv4Addr>,
+}
+
+pub struct Conn {
     carrier: Box<dyn Carrier>,
     session: Session,
     session_id: u32,
     handshake_ms: f64,
     label: String,
     ticket: Option<Vec<u8>>,
+    assigned_ip: Option<Ipv4Addr>,
+    peer_ip: Option<Ipv4Addr>,
+}
+
+impl Conn {
+    pub fn carrier(&mut self) -> &mut dyn Carrier {
+        self.carrier.as_mut()
+    }
+    pub fn session(&mut self) -> &mut Session {
+        &mut self.session
+    }
+    pub fn assigned_ip(&self) -> Option<Ipv4Addr> {
+        self.assigned_ip
+    }
+    pub fn peer_ip(&self) -> Option<Ipv4Addr> {
+        self.peer_ip
+    }
+}
+
+async fn authenticate_conn(
+    carrier: &mut dyn Carrier,
+    session: &mut Session,
+    auth: &ConnectAuth,
+) -> Result<(Ipv4Addr, Ipv4Addr)> {
+    let req = AuthRequest {
+        token: auth.token.clone(),
+        requested_ip: auth.requested_ip,
+    };
+    let frame = session.seal_auth(&req.encode())?;
+    carrier
+        .send(KIND_FRAME, &frame)
+        .await
+        .context("failed to send AUTH")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("authentication timed out");
+        }
+        let recv = tokio::time::timeout(remaining, carrier.recv())
+            .await
+            .map_err(|_| anyhow!("authentication timed out"))?
+            .context("carrier recv failed during AUTH")?;
+        let Some((kind, payload)) = recv else {
+            bail!("carrier closed during AUTH");
+        };
+        if kind != KIND_FRAME {
+            continue;
+        }
+        let events = session
+            .open_frame(&payload)
+            .context("failed to decrypt AUTH reply")?;
+        for event in events {
+            match event {
+                Inbound::AuthOk(payload) => {
+                    let ok = AuthOk::decode(&payload).map_err(|e| anyhow!(e))?;
+                    return Ok((ok.assigned_ip, ok.peer_ip));
+                }
+                Inbound::AuthFail(payload) => {
+                    let fail = AuthFail::decode(&payload)
+                        .map(|f| f.reason)
+                        .unwrap_or_else(|_| "authentication rejected".to_string());
+                    bail!("authentication failed: {fail}");
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Perform a full OSH handshake over `carrier`.
@@ -141,11 +218,12 @@ async fn full_osh_handshake(
     Ok((established, handshake_ms))
 }
 
-async fn connect(
+pub async fn connect_with_auth(
     server_input: &str,
     server_addr: SocketAddr,
     opts: &CarrierArgs,
     server_pub: [u8; 32],
+    auth: Option<&ConnectAuth>,
 ) -> Result<Conn> {
     let verifier =
         IdentityVerifier::from_bytes(&server_pub).context("invalid server public key")?;
@@ -153,15 +231,34 @@ async fn connect(
     let (established, handshake_ms) = full_osh_handshake(carrier.as_mut(), &verifier).await?;
     let ticket = established.ticket.clone();
     let session_id = established.session_id;
+    let mut session = Session::from_established(&established);
+    let mut assigned_ip = None;
+    let mut peer_ip = None;
+    if let Some(auth) = auth {
+        let (ip, peer) = authenticate_conn(carrier.as_mut(), &mut session, auth).await?;
+        assigned_ip = Some(ip);
+        peer_ip = Some(peer);
+    }
 
     Ok(Conn {
         carrier,
-        session: Session::from_established(&established),
+        session,
         session_id,
         handshake_ms,
         label,
         ticket,
+        assigned_ip,
+        peer_ip,
     })
+}
+
+async fn connect(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+) -> Result<Conn> {
+    connect_with_auth(server_input, server_addr, opts, server_pub, None).await
 }
 
 fn print_connected(conn: &Conn) {
@@ -192,6 +289,8 @@ struct ReconnectTarget {
     status: Option<Arc<ClientStatus>>,
     /// Install a host bypass route before dialing (desktop TUN clients).
     configure_bypass: bool,
+    auth_token: Option<String>,
+    local_ip: Ipv4Addr,
 }
 
 fn reconnect_target_from_l3(
@@ -207,6 +306,8 @@ fn reconnect_target_from_l3(
         verbose: opts.verbose,
         status,
         configure_bypass: opts.configure,
+        auth_token: opts.auth_token.clone(),
+        local_ip: opts.local_ip,
     }
 }
 
@@ -242,7 +343,15 @@ async fn wait_resume_reply(carrier: &mut dyn Carrier, deadline: Instant) -> Resu
 async fn reconnect_once(
     target: &ReconnectTarget,
     creds: &ResumeCreds,
-) -> Result<(Box<dyn Carrier>, Session, Option<Vec<u8>>, u32, String)> {
+    requested_ip: Ipv4Addr,
+) -> Result<(
+    Box<dyn Carrier>,
+    Session,
+    Option<Vec<u8>>,
+    u32,
+    String,
+    Option<Ipv4Addr>,
+)> {
     let verifier =
         IdentityVerifier::from_bytes(&target.server_pub).context("invalid server public key")?;
 
@@ -268,19 +377,24 @@ async fn reconnect_once(
                     .context("OSH resume verification failed")?;
                 let sid = established.session_id;
                 let ticket = established.ticket.clone();
+                let mut session = Session::from_established(&established);
+                let mut assigned_ip = None;
+                if let Some(token) = &target.auth_token {
+                    let auth = ConnectAuth {
+                        token: token.clone(),
+                        requested_ip: Some(requested_ip),
+                    };
+                    let (ip, _peer) =
+                        authenticate_conn(carrier.as_mut(), &mut session, &auth).await?;
+                    assigned_ip = Some(ip);
+                }
                 if target.verbose {
                     eprintln!(
                         "reconnect: resumed session {sid:08x} via {label} in {:.2} ms (0-RTT capable)",
                         started.elapsed().as_secs_f64() * 1000.0
                     );
                 }
-                return Ok((
-                    carrier,
-                    Session::from_established(&established),
-                    ticket,
-                    sid,
-                    label,
-                ));
+                return Ok((carrier, session, ticket, sid, label, assigned_ip));
             }
             Ok(ResumeReply::Rejected) => {
                 if target.verbose {
@@ -301,16 +415,20 @@ async fn reconnect_once(
     let (established, ms) = full_osh_handshake(carrier.as_mut(), &verifier).await?;
     let sid = established.session_id;
     let ticket = established.ticket.clone();
+    let mut session = Session::from_established(&established);
+    let mut assigned_ip = None;
+    if let Some(token) = &target.auth_token {
+        let auth = ConnectAuth {
+            token: token.clone(),
+            requested_ip: Some(requested_ip),
+        };
+        let (ip, _peer) = authenticate_conn(carrier.as_mut(), &mut session, &auth).await?;
+        assigned_ip = Some(ip);
+    }
     if target.verbose {
         eprintln!("reconnect: full handshake session {sid:08x} via {label} in {ms:.2} ms");
     }
-    Ok((
-        carrier,
-        Session::from_established(&established),
-        ticket,
-        sid,
-        label,
-    ))
+    Ok((carrier, session, ticket, sid, label, assigned_ip))
 }
 
 async fn alternate_reachable(targets: &[ReconnectTarget]) -> bool {
@@ -362,6 +480,7 @@ async fn reconnect_supervisor(
     let status = targets[0].status.clone();
     let verbose = targets[0].verbose;
     let mut current = 0usize;
+    let mut current_local_ip = targets[0].local_ip;
 
     while let Some(event) = events.recv().await {
         if event != NodeEvent::CarrierLost {
@@ -404,11 +523,21 @@ async fn reconnect_supervisor(
                 };
                 let attempt = tokio::time::timeout(
                     Duration::from_secs(4),
-                    reconnect_once(&candidate, &attempt_creds),
+                    reconnect_once(&candidate, &attempt_creds, current_local_ip),
                 )
                 .await;
                 match attempt {
-                    Ok(Ok((carrier, session, ticket, sid, label))) => {
+                    Ok(Ok((carrier, session, ticket, sid, label, assigned_ip))) => {
+                        if let Some(ip) = assigned_ip {
+                            if ip != current_local_ip {
+                                if verbose {
+                                    eprintln!(
+                                        "reconnect: assigned tunnel IP changed {current_local_ip} -> {ip}"
+                                    );
+                                }
+                                current_local_ip = ip;
+                            }
+                        }
                         let next_creds = ResumeCreds {
                             session_id: sid,
                             ticket: ticket.unwrap_or_default(),
@@ -858,6 +987,8 @@ pub async fn run_socks(
                 verbose,
                 status: None,
                 configure_bypass: false,
+                auth_token: None,
+                local_ip: Ipv4Addr::UNSPECIFIED,
             },
             Vec::new(),
             Vec::new(),
@@ -1320,6 +1451,8 @@ pub struct L3Options {
     pub auto_ping: bool,
     pub verbose: bool,
     pub l3_fec: Option<L3FecConfig>,
+    /// Per-user key token (profile v3 auth.token); None = owner/legacy key.
+    pub auth_token: Option<String>,
 }
 
 /// Build [`L3Options`] for one chosen server of a subscription (DNS resolve included).
@@ -1368,6 +1501,7 @@ pub async fn l3_options_for_server(
         auto_ping,
         verbose,
         l3_fec,
+        auth_token: server.auth_token().map(str::to_string),
     })
 }
 
@@ -1536,6 +1670,52 @@ pub async fn run_l3_with_failover(
     cancel: Option<watch::Receiver<bool>>,
     status: Arc<ClientStatus>,
 ) -> Result<()> {
+    run_l3_internal(
+        dev,
+        opts,
+        failovers,
+        protocol_alternates,
+        None,
+        cancel,
+        status,
+    )
+    .await
+}
+
+/// Like [`run_l3_with_failover`], but the primary carrier/session is already
+/// established (used by Android after pre-auth and VpnService setup).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_l3_preconnected(
+    dev: TunDevice,
+    opts: &L3Options,
+    failovers: Vec<L3Options>,
+    protocol_alternates: Vec<L3Options>,
+    conn: Conn,
+    cancel: Option<watch::Receiver<bool>>,
+    status: Arc<ClientStatus>,
+) -> Result<()> {
+    run_l3_internal(
+        dev,
+        opts,
+        failovers,
+        protocol_alternates,
+        Some(conn),
+        cancel,
+        status,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_l3_internal(
+    dev: TunDevice,
+    opts: &L3Options,
+    failovers: Vec<L3Options>,
+    protocol_alternates: Vec<L3Options>,
+    preconnected: Option<Conn>,
+    cancel: Option<watch::Receiver<bool>>,
+    status: Arc<ClientStatus>,
+) -> Result<()> {
     if !(opts.carrier.is_tls() || opts.carrier.is_media()) {
         bail!("L3 tunnel requires `tls` or `media` carrier");
     }
@@ -1547,47 +1727,56 @@ pub async fn run_l3_with_failover(
 
     let mut last_error: Option<anyhow::Error> = None;
     let mut chosen_index: Option<usize> = None;
-    let mut chosen_conn: Option<Conn> = None;
-    for (idx, candidate) in candidates.iter().enumerate() {
-        if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
-            status.set_disconnected();
-            return Ok(());
-        }
-        status.set_connecting_on(&candidate.carrier.carrier, &candidate.server_name);
-        if idx > 0 {
-            status.set_message("reconnecting");
-        }
-        let attempt = tokio::time::timeout(
-            Duration::from_secs(6),
-            connect(
-                &candidate.server_input,
-                candidate.server_addr,
-                &candidate.carrier,
-                candidate.server_pub,
-            ),
-        )
-        .await;
-        let failure = match attempt {
-            Ok(Ok(conn)) => {
-                chosen_index = Some(idx);
-                chosen_conn = Some(conn);
-                break;
+    let mut chosen_conn: Option<Conn> = preconnected;
+    if chosen_conn.is_some() {
+        chosen_index = Some(0);
+    } else {
+        for (idx, candidate) in candidates.iter().enumerate() {
+            if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+                status.set_disconnected();
+                return Ok(());
             }
-            Ok(Err(e)) => Some(e),
-            Err(_) => Some(anyhow!(
-                "connect to {} ({}) timed out",
-                candidate.server_name,
-                candidate.server_addr
-            )),
-        };
-        if let Some(e) = failure {
-            if opts.verbose {
-                eprintln!(
-                    "initial connect to {} ({}) failed: {e:#}",
-                    candidate.server_name, candidate.server_addr
-                );
+            status.set_connecting_on(&candidate.carrier.carrier, &candidate.server_name);
+            if idx > 0 {
+                status.set_message("reconnecting");
             }
-            last_error = Some(e);
+            let auth = candidate.auth_token.as_ref().map(|token| ConnectAuth {
+                token: token.clone(),
+                requested_ip: None,
+            });
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(6),
+                connect_with_auth(
+                    &candidate.server_input,
+                    candidate.server_addr,
+                    &candidate.carrier,
+                    candidate.server_pub,
+                    auth.as_ref(),
+                ),
+            )
+            .await;
+            let failure = match attempt {
+                Ok(Ok(conn)) => {
+                    chosen_index = Some(idx);
+                    chosen_conn = Some(conn);
+                    break;
+                }
+                Ok(Err(e)) => Some(e),
+                Err(_) => Some(anyhow!(
+                    "connect to {} ({}) timed out",
+                    candidate.server_name,
+                    candidate.server_addr
+                )),
+            };
+            if let Some(e) = failure {
+                if opts.verbose {
+                    eprintln!(
+                        "initial connect to {} ({}) failed: {e:#}",
+                        candidate.server_name, candidate.server_addr
+                    );
+                }
+                last_error = Some(e);
+            }
         }
     }
     let (Some(chosen_index), Some(conn)) = (chosen_index, chosen_conn) else {
@@ -1595,7 +1784,13 @@ pub async fn run_l3_with_failover(
         status.set_error(format!("{e:#}"));
         return Err(e);
     };
-    let active = candidates[chosen_index].clone();
+    let mut active = candidates[chosen_index].clone();
+    if let Some(ip) = conn.assigned_ip() {
+        active.local_ip = ip;
+    }
+    if let Some(peer) = conn.peer_ip() {
+        active.peer_ip = peer;
+    }
     print_connected(&conn);
 
     let mut added_routes: Vec<String> = Vec::new();
@@ -1856,6 +2051,16 @@ pub async fn run_l3_with_failover(
     ping_task.abort();
     health_task.abort();
     reconnect_watch_task.abort();
+    // Ensure the node task (and its authenticated lease) is dropped promptly
+    // when the tunnel is stopped by the user/caller.
+    let _ = node.shutdown().await;
+    if tokio::time::timeout(Duration::from_millis(800), &mut node_task)
+        .await
+        .is_err()
+    {
+        node_task.abort();
+        let _ = node_task.await;
+    }
     if active.configure {
         for cidr in &added_routes {
             if let Err(e) = atp_node::tun::remove_route(&ifname, cidr) {
@@ -1928,6 +2133,7 @@ pub async fn run_tun(
         auto_ping: true,
         verbose,
         l3_fec,
+        auth_token: None,
     };
     run_l3(dev, &options, None, Arc::new(ClientStatus::new())).await
 }

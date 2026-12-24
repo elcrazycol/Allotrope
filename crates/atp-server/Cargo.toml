@@ -10,7 +10,14 @@ anyhow.workspace = true
 atp-carriers.workspace = true
 atp-core.workspace = true
 atp-node.workspace = true
+atp-profile.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 hex.workspace = true
+rusqlite.workspace = true
+qrcode.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

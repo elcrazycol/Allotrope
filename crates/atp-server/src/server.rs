@@ -24,6 +24,7 @@ use atp_core::stream::{decode_stream_payload, StreamReceiver};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 
+use atp_node::auth::SharedAuthenticator;
 use atp_node::node::{Node, NodeConfig, NodeHandle, NodeRole};
 use atp_node::tun::ExitL3;
 
@@ -260,7 +261,12 @@ pub async fn run_udp(bind: &str, seed: Option<[u8; 32]>, verbose: bool) -> Resul
                                 }
                             }
                         },
-                        Inbound::Ack(_) | Inbound::Pong(_) | Inbound::Control(_) => {}
+                        Inbound::Ack(_)
+                        | Inbound::Pong(_)
+                        | Inbound::Control(_)
+                        | Inbound::Auth(_)
+                        | Inbound::AuthOk(_)
+                        | Inbound::AuthFail(_) => {}
                     }
                 }
             }
@@ -292,6 +298,7 @@ fn load_or_generate_identity(seed: Option<[u8; 32]>) -> IdentityKey {
 /// Every accepted WebSocket connection is a separate ATP session. A resumed
 /// connection (valid session ticket) is ATTACHed to the existing server-side
 /// Node, keeping proxy streams and L3 state alive across carrier loss.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_tls(
     bind: &str,
     seed: Option<[u8; 32]>,
@@ -300,6 +307,7 @@ pub async fn run_tls(
     key: PathBuf,
     ws_path: String,
     exit_l3: Option<Arc<ExitL3>>,
+    authenticator: Option<SharedAuthenticator>,
 ) -> Result<()> {
     let identity = load_or_generate_identity(seed);
     let pubkey = identity.public_bytes();
@@ -340,8 +348,11 @@ pub async fn run_tls(
         let osh = osh.clone();
         let exit_l3 = exit_l3.clone();
         let nodes = nodes.clone();
+        let authenticator = authenticator.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_tls_connection(ws, osh, verbose, exit_l3, nodes).await {
+            if let Err(e) =
+                handle_tls_connection(ws, osh, verbose, exit_l3, nodes, authenticator).await
+            {
                 if verbose {
                     eprintln!("tls session ended with error: {e:#}");
                 }
@@ -357,18 +368,21 @@ async fn handle_tls_connection(
     verbose: bool,
     exit_l3: Option<Arc<ExitL3>>,
     nodes: NodeRegistry,
+    authenticator: Option<SharedAuthenticator>,
 ) -> Result<()> {
-    handle_carrier_session(Box::new(ws), osh, verbose, exit_l3, nodes).await
+    handle_carrier_session(Box::new(ws), osh, verbose, exit_l3, nodes, authenticator).await
 }
 
 /// Run the DTLS 1.2 + SRTP media carrier (UDP): WebRTC-like transport with
 /// STUN decoy responses and SRTP-protected RTP payloads.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_media(
     bind: &str,
     seed: Option<[u8; 32]>,
     verbose: bool,
     exit_l3: Option<Arc<ExitL3>>,
     shaping: MediaShaping,
+    authenticator: Option<SharedAuthenticator>,
 ) -> Result<()> {
     let identity = load_or_generate_identity(seed);
     let pubkey = identity.public_bytes();
@@ -397,12 +411,20 @@ pub async fn run_media(
         let osh = osh.clone();
         let exit_l3 = exit_l3.clone();
         let nodes = nodes.clone();
+        let authenticator = authenticator.clone();
         if verbose {
             println!("media peer {}: DTLS-SRTP established", carrier.peer());
         }
         tokio::spawn(async move {
-            if let Err(e) =
-                handle_carrier_session(Box::new(carrier), osh, verbose, exit_l3, nodes).await
+            if let Err(e) = handle_carrier_session(
+                Box::new(carrier),
+                osh,
+                verbose,
+                exit_l3,
+                nodes,
+                authenticator,
+            )
+            .await
             {
                 if verbose {
                     eprintln!("media session ended with error: {e:#}");
@@ -423,6 +445,7 @@ async fn handle_carrier_session(
     verbose: bool,
     exit_l3: Option<Arc<ExitL3>>,
     nodes: NodeRegistry,
+    authenticator: Option<SharedAuthenticator>,
 ) -> Result<()> {
     let first = tokio::time::timeout(Duration::from_secs(10), carrier.recv())
         .await
@@ -448,7 +471,7 @@ async fn handle_carrier_session(
                 println!("session {:08x}: OSH ok (full)", established.session_id);
             }
             let session = Session::from_established(&established);
-            spawn_server_node(carrier, session, verbose, exit_l3, nodes).await;
+            spawn_server_node(carrier, session, verbose, exit_l3, nodes, authenticator).await;
         }
         KIND_OSH_RESUME => {
             let resumed = {
@@ -487,7 +510,8 @@ async fn handle_carrier_session(
                     };
                     // No live node for this session (e.g. server restart):
                     // create a fresh node with the resumed keys.
-                    spawn_server_node(carrier, session, verbose, exit_l3, nodes).await;
+                    spawn_server_node(carrier, session, verbose, exit_l3, nodes, authenticator)
+                        .await;
                 }
                 Err(e) => {
                     if verbose {
@@ -509,16 +533,22 @@ async fn spawn_server_node(
     verbose: bool,
     exit_l3: Option<Arc<ExitL3>>,
     nodes: NodeRegistry,
+    authenticator: Option<SharedAuthenticator>,
 ) {
     let sid = session.session_id();
     let (config, l3_rx) = if let Some(exit) = &exit_l3 {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         (
-            NodeConfig::server_l3(verbose, tx).with_l3_fec(exit.l3_fec),
+            NodeConfig::server_l3(verbose, tx)
+                .with_l3_fec(exit.l3_fec)
+                .with_authenticator(authenticator),
             Some(rx),
         )
     } else {
-        (NodeConfig::server(verbose), None)
+        (
+            NodeConfig::server(verbose).with_authenticator(authenticator),
+            None,
+        )
     };
     let (handle, task) = Node::spawn(carrier, session, NodeRole::Server, config);
     if let (Some(exit), Some(rx)) = (&exit_l3, l3_rx) {

@@ -1,0 +1,410 @@
+//! Minimal built-in admin panel: HTTP/1.1 JSON API + embedded single-page UI.
+//! Intended to bind on 127.0.0.1 behind an SSH tunnel; authenticated with a
+//! bearer token stored in a root-only file.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+use atp_profile::Profile;
+use rand::RngCore;
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::users::{AuthService, PanelUser};
+
+const PANEL_HTML: &str = include_str!("panel.html");
+
+struct PanelState {
+    token: String,
+    auth: Arc<AuthService>,
+    template: Profile,
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn resolve_token(explicit: Option<String>, token_file: &Path) -> Result<String> {
+    if let Some(token) = explicit
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(token);
+    }
+    if let Ok(existing) = std::fs::read_to_string(token_file) {
+        let existing = existing.trim().to_string();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    let token = random_hex(24);
+    if let Some(parent) = token_file.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(token_file, format!("{token}\n"))
+        .with_context(|| format!("cannot write panel token file {}", token_file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(token_file, std::fs::Permissions::from_mode(0o600));
+    }
+    eprintln!(
+        "panel: generated admin token in {} (read with: sudo cat {})",
+        token_file.display(),
+        token_file.display()
+    );
+    Ok(token)
+}
+
+/// Start the embedded panel server in a background tokio task.
+pub fn spawn_panel(
+    listen: &str,
+    token: Option<String>,
+    token_file: &Path,
+    auth: Arc<AuthService>,
+    template: Profile,
+) -> Result<()> {
+    let token = resolve_token(token, token_file)?;
+    let listen = listen.to_string();
+    let state = Arc::new(PanelState {
+        token,
+        auth,
+        template,
+    });
+    tokio::spawn(async move {
+        if let Err(e) = serve(&listen, state).await {
+            eprintln!("panel: server stopped: {e:#}");
+        }
+    });
+    Ok(())
+}
+
+async fn serve(listen: &str, state: Arc<PanelState>) -> Result<()> {
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("panel: cannot bind {listen}"))?;
+    eprintln!(
+        "panel: listening on http://{} (use SSH tunnel: ssh -L 8088:127.0.0.1:8088 root@<vps>)",
+        listener.local_addr()?
+    );
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_conn(stream, state).await {
+                let _ = e;
+            }
+        });
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: std::collections::HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if buf.len() > 64 * 1024 {
+            bail!("request headers too large");
+        }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow!("request timeout"))??;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.lines();
+    let request_line = lines.next().ok_or_else(|| anyhow!("empty request"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let raw_path = parts.next().unwrap_or("/").to_string();
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    let mut headers = std::collections::HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if content_len > 1024 * 1024 {
+        bail!("request body too large");
+    }
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < content_len {
+        let need = content_len - body.len();
+        let read_len = need.min(tmp.len());
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read(&mut tmp[..read_len]),
+        )
+        .await
+        .map_err(|_| anyhow!("body timeout"))??;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.shutdown().await.ok();
+    Ok(())
+}
+
+async fn write_json(stream: &mut TcpStream, status: u16, value: Value) -> Result<()> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(stream, status, "application/json; charset=utf-8", &body).await
+}
+
+fn authorized(req: &HttpRequest, state: &PanelState) -> bool {
+    let Some(header) = req.headers.get("authorization") else {
+        return false;
+    };
+    let Some(token) = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    token.len() == state.token.len()
+        && token
+            .bytes()
+            .zip(state.token.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+fn parse_body(body: &[u8]) -> Result<Map<String, Value>> {
+    let value: Value = serde_json::from_slice(body).context("invalid JSON body")?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow!("JSON object expected"))
+}
+
+fn parse_id(segment: &str) -> Result<i64> {
+    segment
+        .trim_matches('"')
+        .parse::<i64>()
+        .map_err(|_| anyhow!("invalid user id"))
+}
+
+fn user_json(state: &PanelState, mut user: PanelUser) -> Value {
+    if let Some(key) = user
+        .keys
+        .iter()
+        .rev()
+        .find(|k| k.revoked_at.is_none())
+        .cloned()
+    {
+        user.token_key_id = Some(key.key_id.clone());
+        user.full_key = state
+            .auth
+            .generate_subscription_key(&state.template, &user, &key)
+            .ok();
+    }
+    serde_json::to_value(&user).unwrap_or(Value::Null)
+}
+
+async fn handle_conn(mut stream: TcpStream, state: Arc<PanelState>) -> Result<()> {
+    let Some(req) = read_request(&mut stream).await? else {
+        return Ok(());
+    };
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        return write_response(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            PANEL_HTML.as_bytes(),
+        )
+        .await;
+    }
+    if !req.path.starts_with("/api/") {
+        return write_json(&mut stream, 404, json!({"ok": false, "error": "not found"})).await;
+    }
+    if !authorized(&req, &state) {
+        return write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "unauthorized"}),
+        )
+        .await;
+    }
+    let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    // segments[0] == "api"
+    let result = match (req.method.as_str(), segments.as_slice()) {
+        ("GET", ["api", "state"]) => api_state(&state).await,
+        ("POST", ["api", "users"]) => api_create_user(&state, &req.body).await,
+        ("POST", ["api", "qr"]) => api_qr(&req.body).await,
+        ("POST", ["api", "users", id, "update"]) => {
+            api_update_user(&state, parse_id(id)?, &req.body).await
+        }
+        ("POST", ["api", "users", id, "kick"]) => api_kick(&state, parse_id(id)?).await,
+        ("POST", ["api", "users", id, "reset-usage"]) => {
+            api_reset_usage(&state, parse_id(id)?).await
+        }
+        ("POST", ["api", "users", id, "rekey"]) => api_rekey(&state, parse_id(id)?).await,
+        ("DELETE", ["api", "users", id]) => api_delete_user(&state, parse_id(id)?).await,
+        _ => Ok((404, json!({"ok": false, "error": "not found"}))),
+    };
+    match result {
+        Ok((status, value)) => write_json(&mut stream, status, value).await,
+        Err(e) => {
+            write_json(
+                &mut stream,
+                400,
+                json!({"ok": false, "error": format!("{e:#}")}),
+            )
+            .await
+        }
+    }
+}
+
+async fn api_state(state: &PanelState) -> Result<(u16, Value)> {
+    let users = state.auth.list_users()?;
+    let users: Vec<Value> = users.into_iter().map(|u| user_json(state, u)).collect();
+    let server = state.template.servers.first();
+    Ok((
+        200,
+        json!({
+            "ok": true,
+            "server": {
+                "name": server.map(|s| s.name.clone()).unwrap_or_else(|| "Allotrope".into()),
+                "host": server.map(|s| s.host.clone()).unwrap_or_default(),
+                "carrier": state.auth.carrier(),
+            },
+            "users": users,
+        }),
+    ))
+}
+
+fn optional_i64(map: &Map<String, Value>, key: &str) -> Option<Option<i64>> {
+    if !map.contains_key(key) {
+        return None;
+    }
+    let v = &map[key];
+    if v.is_null() {
+        Some(None)
+    } else {
+        v.as_i64().map(Some)
+    }
+}
+
+async fn api_create_user(state: &PanelState, body: &[u8]) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("name is required"))?;
+    let quota_bytes = optional_i64(&map, "quota_bytes").unwrap_or(None);
+    let expires_at = optional_i64(&map, "expires_at").unwrap_or(None);
+    let max_devices = map.get("max_devices").and_then(Value::as_i64).unwrap_or(3);
+    let user_id = state
+        .auth
+        .create_user(name, quota_bytes, expires_at, max_devices)?;
+    state.auth.create_key(user_id, Some("main"))?;
+    let user = state.auth.get_user(user_id)?;
+    Ok((201, json!({"ok": true, "user": user_json(state, user)})))
+}
+
+async fn api_update_user(state: &PanelState, user_id: i64, body: &[u8]) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let name = map.get("name").and_then(Value::as_str);
+    let enabled = map.get("enabled").and_then(Value::as_bool);
+    let quota_bytes = optional_i64(&map, "quota_bytes");
+    let expires_at = optional_i64(&map, "expires_at");
+    let max_devices = map.get("max_devices").and_then(Value::as_i64);
+    state
+        .auth
+        .update_user(user_id, name, enabled, quota_bytes, expires_at, max_devices)?;
+    let user = state.auth.get_user(user_id)?;
+    Ok((200, json!({"ok": true, "user": user_json(state, user)})))
+}
+
+async fn api_kick(state: &PanelState, user_id: i64) -> Result<(u16, Value)> {
+    let count = state.auth.kick_user(user_id)?;
+    Ok((200, json!({"ok": true, "kicked": count})))
+}
+
+async fn api_reset_usage(state: &PanelState, user_id: i64) -> Result<(u16, Value)> {
+    state.auth.reset_usage(user_id)?;
+    let user = state.auth.get_user(user_id)?;
+    Ok((200, json!({"ok": true, "user": user_json(state, user)})))
+}
+
+async fn api_rekey(state: &PanelState, user_id: i64) -> Result<(u16, Value)> {
+    state.auth.rekey_user(user_id)?;
+    let user = state.auth.get_user(user_id)?;
+    Ok((200, json!({"ok": true, "user": user_json(state, user)})))
+}
+
+async fn api_delete_user(state: &PanelState, user_id: i64) -> Result<(u16, Value)> {
+    state.auth.delete_user(user_id)?;
+    Ok((200, json!({"ok": true})))
+}
+
+async fn api_qr(body: &[u8]) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let text = map
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("text is required"))?;
+    if text.len() > 4096 {
+        bail!("text is too long");
+    }
+    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| anyhow!("QR: {e}"))?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(qrcode::render::svg::Color("#0b0f14"))
+        .light_color(qrcode::render::svg::Color("#f2f5f9"))
+        .build();
+    Ok((200, json!({"ok": true, "svg": svg})))
+}

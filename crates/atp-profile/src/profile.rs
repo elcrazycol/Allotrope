@@ -127,6 +127,9 @@ pub struct AuthProfile {
     /// Informational expiry Unix timestamp in seconds (enforced server-side).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Maximum simultaneous devices/sessions using this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_devices: Option<u16>,
 }
 
 impl AuthProfile {
@@ -150,6 +153,7 @@ impl AuthProfile {
             && self.key_id.is_none()
             && self.quota_bytes.is_none()
             && self.expires_at.is_none()
+            && self.max_devices.is_none()
     }
 }
 
@@ -787,6 +791,7 @@ mod tests {
             key_id: Some("key-42".into()),
             quota_bytes: Some(50 * 1024 * 1024 * 1024),
             expires_at: Some(1_900_000_000),
+            max_devices: Some(3),
         });
         // Per-user tunnel IPs live in the existing tls/media address fields.
         server.tls.address = "10.7.0.42".into();
@@ -805,6 +810,7 @@ mod tests {
         assert_eq!(auth.device_id.as_deref(), Some("phone-1"));
         assert_eq!(auth.key_id.as_deref(), Some("key-42"));
         assert_eq!(auth.quota_bytes, Some(50 * 1024 * 1024 * 1024));
+        assert_eq!(auth.max_devices, Some(3));
         assert_eq!(srv.tls.address, "10.7.0.42");
         assert_eq!(srv.media.address, "10.8.0.42");
     }

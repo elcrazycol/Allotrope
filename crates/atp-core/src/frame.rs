@@ -39,6 +39,9 @@ pub enum FrameType {
     Pong = 7,
     Ctrl = 8,
     KeyUpdate = 9,
+    Auth = 10,
+    AuthOk = 11,
+    AuthFail = 12,
 }
 
 impl FrameType {
@@ -53,6 +56,9 @@ impl FrameType {
             7 => Ok(Self::Pong),
             8 => Ok(Self::Ctrl),
             9 => Ok(Self::KeyUpdate),
+            10 => Ok(Self::Auth),
+            11 => Ok(Self::AuthOk),
+            12 => Ok(Self::AuthFail),
             _ => Err(Error::Malformed("unknown frame type")),
         }
     }

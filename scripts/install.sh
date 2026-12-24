@@ -339,6 +339,15 @@ fi
 # NAT + forwarding.
 # ---------------------------------------------------------------------------
 info "Writing NAT script and systemd units..."
+PANEL_AUTH="--users-db /etc/allotrope/users.db"
+PANEL_UI="--profile-key-file /etc/allotrope/subscription.txt --panel-bind 127.0.0.1:8088 --panel-token-file /etc/allotrope/panel.token"
+if [ -z "$DOMAIN" ]; then
+  MEDIA_UI="$PANEL_UI"
+  TLS_UI=""
+else
+  MEDIA_UI=""
+  TLS_UI="$PANEL_UI"
+fi
 cat > /usr/local/sbin/atp-nat.sh <<'NAT'
 #!/bin/sh
 # IPv4 forwarding + MASQUERADE for Allotrope TUN subnets (TLS 10.7.0.0/24, media 10.8.0.0/24).
@@ -378,7 +387,7 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 UNIT
 
-cat > /etc/systemd/system/atp-media.service <<'UNIT'
+cat > /etc/systemd/system/atp-media.service <<UNIT
 [Unit]
 Description=Allotrope DTLS-SRTP media exit (UDP 443)
 After=network-online.target atp-nat.service
@@ -387,7 +396,7 @@ Wants=network-online.target atp-nat.service
 [Service]
 Type=simple
 EnvironmentFile=/etc/allotrope/seed.env
-ExecStart=/usr/local/bin/atp server --carrier media --bind 0.0.0.0:443 --seed ${SEED} --tun-address 10.8.0.1 --tun-peer 10.8.0.2 --tun-netmask 255.255.255.0 --tun-mtu 1280 --l3-fec 4+1 --media-profile voice
+ExecStart=/usr/local/bin/atp server --carrier media --bind 0.0.0.0:443 --seed \${SEED} --tun-address 10.8.0.1 --tun-peer 10.8.0.2 --tun-netmask 255.255.255.0 --tun-mtu 1280 --l3-fec 4+1 --media-profile voice $PANEL_AUTH $MEDIA_UI
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -408,7 +417,7 @@ Wants=network-online.target atp-nat.service
 [Service]
 Type=simple
 EnvironmentFile=/etc/allotrope/seed.env
-ExecStart=/usr/local/bin/atp server --carrier tls --bind 0.0.0.0:443 --seed \${SEED} --cert ${CERT_DIR}/fullchain.pem --key ${CERT_DIR}/privkey.pem --ws-path /api/events --tun-address 10.7.0.1 --tun-peer 10.7.0.2 --tun-netmask 255.255.255.0 --tun-mtu 1280 --l3-fec 4+1
+ExecStart=/usr/local/bin/atp server --carrier tls --bind 0.0.0.0:443 --seed \${SEED} --cert ${CERT_DIR}/fullchain.pem --key ${CERT_DIR}/privkey.pem --ws-path /api/events --tun-address 10.7.0.1 --tun-peer 10.7.0.2 --tun-netmask 255.255.255.0 --tun-mtu 1280 --l3-fec 4+1 $PANEL_AUTH $TLS_UI
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -428,9 +437,29 @@ HOST="${DOMAIN:-$PUBLIC_IP}"
 [ -n "$HOST" ] || HOST="$(hostname -f 2>/dev/null || hostname)"
 KEY_ARGS=(--host "$HOST" --pubkey "$PUB" --name "$SERVER_NAME")
 if [ -z "$TLS_DOMAIN" ]; then KEY_ARGS+=(--carrier media); fi
-SUBSCRIPTION="$("$BIN" profile-key "${KEY_ARGS[@]}")"
-printf '%s\n' "$SUBSCRIPTION" > "$ETC/subscription.txt"
-chmod 600 "$ETC/subscription.txt"
+USERS_DB="$ETC/users.db"
+if [ -s "$USERS_DB" ] && [ -s "$ETC/subscription.txt" ]; then
+  # Keep the tokenized owner key from the previous install as template.
+  SUBSCRIPTION="$(cat "$ETC/subscription.txt")"
+else
+  SUBSCRIPTION="$("$BIN" profile-key "${KEY_ARGS[@]}")"
+  printf '%s\n' "$SUBSCRIPTION" > "$ETC/subscription.txt"
+  chmod 600 "$ETC/subscription.txt"
+fi
+
+# Multi-user DB + owner key + admin panel token (idempotent).
+PANEL_TOKEN_FILE="$ETC/panel.token"
+if [ ! -s "$PANEL_TOKEN_FILE" ]; then
+  (umask 077; openssl rand -hex 24 > "$PANEL_TOKEN_FILE")
+  chmod 600 "$PANEL_TOKEN_FILE"
+fi
+if [ -z "$TLS_DOMAIN" ]; then
+  INIT_CARRIER="media"; INIT_TUN="10.8.0.1"
+else
+  INIT_CARRIER="tls"; INIT_TUN="10.7.0.1"
+fi
+SUBSCRIPTION="$("$BIN" panel-init --users-db "$USERS_DB" --seed "$SEED" --carrier "$INIT_CARRIER" --tun-address "$INIT_TUN" --profile-key-file "$ETC/subscription.txt" --output "$ETC/subscription.txt" --name owner --max-devices 16)"
+chmod 600 "$USERS_DB" "$ETC/subscription.txt" 2>/dev/null || true
 
 {
   printf 'CFG_DOMAIN=%q\n' "$DOMAIN"
@@ -487,7 +516,9 @@ printf '  Public key: %s\n\n' "$PUB"
 printf '%s  Subscription key (paste it into the Android/macOS client):%s\n' "$C_BOLD" "$C_RESET"
 printf '\n%s\n\n' "$SUBSCRIPTION"
 printf '  Saved to: %s\n' "$ETC/subscription.txt"
-printf '  Show again:  sudo cat %s\n\n' "$ETC/subscription.txt"
+printf '  Show again:  sudo cat %s\n' "$ETC/subscription.txt"
+printf '  Panel:       http://127.0.0.1:8088 (SSH tunnel: ssh -L 8088:127.0.0.1:8088 root@<server>)\n'
+printf '  Panel token: sudo cat %s\n\n' "$PANEL_TOKEN_FILE"
 printf '  Clients & guide: %s\n' "$WIKI_URL"
 printf '  Releases:        %s\n' "$RELEASES_URL"
 printf '  Logs:            journalctl -u atp-tls -u atp-media -f  (do not run services with --verbose)\n'

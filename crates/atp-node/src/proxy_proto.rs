@@ -16,6 +16,7 @@ pub const CTRL_OPEN_TCP: u8 = 1;
 pub const CTRL_OPEN_OK: u8 = 2;
 pub const CTRL_OPEN_ERR: u8 = 3;
 pub const CTRL_CLOSE: u8 = 4;
+pub const CTRL_LOGOUT: u8 = 5;
 
 pub const SOCKS5_REP_SUCCESS: u8 = 0x00;
 pub const SOCKS5_REP_GENERAL_FAILURE: u8 = 0x01;
@@ -131,6 +132,9 @@ pub fn encode_ctrl(msg: &CtrlMsg) -> Vec<u8> {
             out.push(CTRL_CLOSE);
             out.extend_from_slice(&stream_id.to_be_bytes());
         }
+        CtrlMsg::Logout => {
+            out.push(CTRL_LOGOUT);
+        }
     }
     out
 }
@@ -178,6 +182,12 @@ pub fn decode_ctrl(buf: &[u8]) -> Result<CtrlMsg, &'static str> {
                 stream_id: read_sid(rest)?,
             })
         }
+        CTRL_LOGOUT => {
+            if !rest.is_empty() {
+                return Err("bad LOGOUT length");
+            }
+            Ok(CtrlMsg::Logout)
+        }
         _ => Err("unknown control opcode"),
     }
 }
@@ -185,10 +195,22 @@ pub fn decode_ctrl(buf: &[u8]) -> Result<CtrlMsg, &'static str> {
 /// Proxy-plan ATP control messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CtrlMsg {
-    OpenTcp { stream_id: u32, target: TargetAddr },
-    OpenOk { stream_id: u32 },
-    OpenErr { stream_id: u32, rep: u8 },
-    Close { stream_id: u32 },
+    OpenTcp {
+        stream_id: u32,
+        target: TargetAddr,
+    },
+    OpenOk {
+        stream_id: u32,
+    },
+    OpenErr {
+        stream_id: u32,
+        rep: u8,
+    },
+    Close {
+        stream_id: u32,
+    },
+    /// Graceful client shutdown: server releases the auth lease immediately.
+    Logout,
 }
 
 // ---------------------------------------------------------------------------

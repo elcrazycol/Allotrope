@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 type ProbeOutcome = Result<(f64, String), String>;
 use atp_client::client::{
-    l3_plan_with_failover, normalize_carrier_override, probe_server_best_carrier,
-    run_l3_with_failover, select_endpoint_for_connect,
+    connect_with_auth, l3_plan_with_failover, normalize_carrier_override,
+    probe_server_best_carrier, run_l3_preconnected, run_l3_with_failover,
+    select_endpoint_for_connect, Conn, ConnectAuth,
 };
 use atp_client::status::ClientStatus;
 use atp_node::tun::TunDevice;
@@ -74,6 +75,19 @@ fn ping_state() -> &'static Mutex<PingState> {
 fn ping_generation() -> &'static AtomicU64 {
     static GEN: OnceLock<AtomicU64> = OnceLock::new();
     GEN.get_or_init(|| AtomicU64::new(0))
+}
+
+struct PendingConn {
+    key: String,
+    profile: Profile,
+    server: ServerProfile,
+    carrier: String,
+    conn: Conn,
+}
+
+fn pending_conn_slot() -> &'static Mutex<Option<PendingConn>> {
+    static PENDING: OnceLock<Mutex<Option<PendingConn>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(None))
 }
 
 fn jstring(env: &mut JNIEnv, value: String) -> jstring {
@@ -215,6 +229,8 @@ fn start_session(
 
     let selection = selection.trim().to_string();
     let carrier_owned = carrier_override.clone();
+    let key_for_pending = key.trim().to_string();
+    let profile_owned = profile.clone();
     let status_worker = status.clone();
     std::thread::Builder::new()
         .name("atp-tun".to_string())
@@ -231,18 +247,37 @@ fn start_session(
                 }
             };
             runtime.block_on(async move {
-                let endpoint = match select_endpoint_for_connect(
-                    &profile,
-                    carrier_owned.as_deref(),
-                    Some(selection.as_str()),
-                )
-                .await
-                {
-                    Ok(endpoint) => endpoint,
-                    Err(e) => {
-                        status_worker.set_error(format!("{e:#}"));
-                        return;
+                let prepared = {
+                    let mut slot = pending_conn_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match slot.take() {
+                        Some(p) if p.key == key_for_pending => Some(p),
+                        _ => None,
                     }
+                };
+                let (profile, chosen, carrier, preconnected) = if let Some(p) = prepared {
+                    (p.profile, p.server, p.carrier, Some(p.conn))
+                } else {
+                    let endpoint = match select_endpoint_for_connect(
+                        &profile_owned,
+                        carrier_owned.as_deref(),
+                        Some(selection.as_str()),
+                    )
+                    .await
+                    {
+                        Ok(endpoint) => endpoint,
+                        Err(e) => {
+                            status_worker.set_error(format!("{e:#}"));
+                            return;
+                        }
+                    };
+                    (
+                        profile_owned.clone(),
+                        endpoint.server,
+                        endpoint.carrier,
+                        None,
+                    )
                 };
                 if *cancel_rx.borrow() {
                     status_worker.set_disconnected();
@@ -250,8 +285,8 @@ fn start_session(
                 }
                 let plan = match l3_plan_with_failover(
                     &profile,
-                    &endpoint.server,
-                    Some(&endpoint.carrier),
+                    &chosen,
+                    Some(&carrier),
                     auto_protocol,
                     false,
                     "none",
@@ -273,16 +308,29 @@ fn start_session(
                         return;
                     }
                 };
-                if let Err(e) = run_l3_with_failover(
-                    dev,
-                    &plan.primary,
-                    plan.failovers,
-                    plan.protocol_alternates,
-                    Some(cancel_rx),
-                    status_worker.clone(),
-                )
-                .await
-                {
+                let result = if let Some(conn) = preconnected {
+                    run_l3_preconnected(
+                        dev,
+                        &plan.primary,
+                        plan.failovers,
+                        plan.protocol_alternates,
+                        conn,
+                        Some(cancel_rx),
+                        status_worker.clone(),
+                    )
+                    .await
+                } else {
+                    run_l3_with_failover(
+                        dev,
+                        &plan.primary,
+                        plan.failovers,
+                        plan.protocol_alternates,
+                        Some(cancel_rx),
+                        status_worker.clone(),
+                    )
+                    .await
+                };
+                if let Err(e) = result {
                     status_worker.set_error(format!("{e:#}"));
                 }
             });
@@ -407,14 +455,53 @@ fn choose_carrier(key: &str, carrier: &str, selection: &str) -> Result<String, S
         .server
         .l3_profile(Some(&endpoint.carrier))
         .map_err(|e| format!("{e:#}"))?;
-    let _ = endpoint
+    let carrier_args = endpoint
         .server
         .carrier_args(Some(&endpoint.carrier))
         .map_err(|e| format!("{e:#}"))?;
-    let _ = endpoint
+    let pubkey = endpoint
         .server
         .pubkey_bytes()
         .map_err(|e| format!("{e:#}"))?;
+    let auth = endpoint.server.auth_token().map(|token| ConnectAuth {
+        token: token.to_string(),
+        requested_ip: None,
+    });
+    let addr = runtime
+        .block_on(resolve_server_addr(&l3.server))
+        .map_err(|e| e.to_string())?;
+    let resolved = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                connect_with_auth(&l3.server, addr, &carrier_args, pubkey, auth.as_ref()),
+            )
+            .await
+        })
+        .map_err(|_| "connection timed out".to_string())?;
+    let conn = resolved.map_err(|e| format!("{e:#}"))?;
+    let assigned = conn.assigned_ip().unwrap_or_else(|| {
+        l3.address
+            .parse()
+            .unwrap_or(std::net::Ipv4Addr::new(10, 7, 0, 2))
+    });
+    let peer = conn.peer_ip().unwrap_or_else(|| {
+        l3.peer
+            .parse()
+            .unwrap_or(std::net::Ipv4Addr::new(10, 7, 0, 1))
+    });
+    {
+        let mut slot = pending_conn_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(PendingConn {
+            key: key.trim().to_string(),
+            profile: profile.clone(),
+            server: endpoint.server.clone(),
+            carrier: endpoint.carrier.clone(),
+            conn,
+        });
+    }
     let servers: Vec<_> = profile
         .servers
         .iter()
@@ -428,13 +515,22 @@ fn choose_carrier(key: &str, carrier: &str, selection: &str) -> Result<String, S
         "carrier": endpoint.carrier,
         "rtt_ms": endpoint.rtt_ms,
         "auto_carrier": endpoint.auto_carrier,
-        "address": l3.address,
-        "peer": l3.peer,
+        "address": assigned.to_string(),
+        "peer": peer.to_string(),
         "mtu": l3.mtu,
         "fec": l3.fec,
         "server_input": l3.server,
     })
     .to_string())
+}
+
+async fn resolve_server_addr(server_input: &str) -> Result<std::net::SocketAddr, String> {
+    let mut addrs = tokio::net::lookup_host(server_input)
+        .await
+        .map_err(|e| format!("cannot resolve {server_input}: {e}"))?;
+    addrs
+        .next()
+        .ok_or_else(|| format!("no addresses resolved for {server_input}"))
 }
 
 #[no_mangle]
@@ -587,5 +683,9 @@ pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_stopSession(
         if let Some(current) = slot.take() {
             let _ = current.cancel.send(true);
         }
+        let mut pending = pending_conn_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.take();
     });
 }

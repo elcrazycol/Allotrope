@@ -34,6 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
+use crate::auth::{AuthDecision, AuthFail, AuthOk, AuthRequest, SharedAuthenticator};
 use crate::proxy_proto::{
     decode_ctrl, encode_ctrl, CtrlMsg, TargetAddr, SOCKS5_REP_COMMAND_NOT_SUPPORTED,
     SOCKS5_REP_CONNECTION_REFUSED, SOCKS5_REP_GENERAL_FAILURE, SOCKS5_REP_HOST_UNREACHABLE,
@@ -155,6 +156,9 @@ pub struct NodeConfig {
     /// How long to wait without a carrier for a replacement transport before
     /// giving up (`0` = wait indefinitely while the reconnect supervisor works).
     pub carrier_lost_grace_secs: u64,
+    /// Optional per-user authenticator (server side). When set, clients must
+    /// authenticate with FrameType::Auth after OSH and resume.
+    pub authenticator: Option<SharedAuthenticator>,
 }
 
 impl NodeConfig {
@@ -170,6 +174,7 @@ impl NodeConfig {
             event_tx: None,
             rekey_secs: 0,
             carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
+            authenticator: None,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -187,6 +192,7 @@ impl NodeConfig {
             event_tx: None,
             rekey_secs: 0,
             carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
+            authenticator: None,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -204,6 +210,7 @@ impl NodeConfig {
             event_tx: None,
             rekey_secs: 0,
             carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
+            authenticator: None,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -221,6 +228,7 @@ impl NodeConfig {
             event_tx: None,
             rekey_secs: 0,
             carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
+            authenticator: None,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -253,6 +261,12 @@ impl NodeConfig {
     /// Override the offline grace period for a lost carrier (`0` = wait forever).
     pub fn with_carrier_lost_grace_secs(mut self, secs: u64) -> Self {
         self.carrier_lost_grace_secs = secs;
+        self
+    }
+
+    /// Attach a per-user authenticator (requires AUTH before data flows).
+    pub fn with_authenticator(mut self, authenticator: Option<SharedAuthenticator>) -> Self {
+        self.authenticator = authenticator;
         self
     }
 }
@@ -509,6 +523,12 @@ enum Step {
     Tick,
 }
 
+struct NodeAuthState {
+    lease_id: String,
+    pending_bytes: u64,
+    last_flush: Instant,
+}
+
 /// The node task. Created via [`Node::spawn`].
 pub struct Node {
     carrier: Option<Box<dyn Carrier>>,
@@ -530,9 +550,102 @@ pub struct Node {
     l3_offline_queue: Vec<Vec<u8>>,
     pending_pings: HashMap<u64, (Instant, oneshot::Sender<f64>)>,
     shutdown: bool,
+    auth_state: Option<NodeAuthState>,
 }
 
 impl Node {
+    fn release_auth_lease(&mut self) {
+        if let (Some(authenticator), Some(state)) =
+            (self.config.authenticator.clone(), self.auth_state.take())
+        {
+            if state.pending_bytes > 0 {
+                let _ = authenticator.refresh(&state.lease_id, state.pending_bytes);
+            }
+            authenticator.release(&state.lease_id);
+        }
+    }
+
+    fn note_usage(&mut self, bytes: usize) {
+        if let Some(state) = self.auth_state.as_mut() {
+            state.pending_bytes = state.pending_bytes.saturating_add(bytes as u64);
+        }
+    }
+
+    fn flush_auth_usage(&mut self) -> bool {
+        let Some(authenticator) = self.config.authenticator.clone() else {
+            return false;
+        };
+        let Some(state) = self.auth_state.as_mut() else {
+            return false;
+        };
+        let decision = authenticator.refresh(&state.lease_id, state.pending_bytes);
+        state.pending_bytes = 0;
+        state.last_flush = Instant::now();
+        match decision {
+            AuthDecision::Continue => false,
+            AuthDecision::Kick(reason) => {
+                if self.config.verbose {
+                    eprintln!("node: kicking authenticated session: {reason}");
+                }
+                true
+            }
+        }
+    }
+
+    async fn handle_auth(&mut self, payload: &[u8]) -> Result<()> {
+        let Some(authenticator) = self.config.authenticator.clone() else {
+            let fail = AuthFail {
+                reason: "user authentication is not enabled on this server".to_string(),
+            };
+            let frame = self.session.seal_auth_fail(&fail.encode())?;
+            let _ = self.send_frame(&frame).await;
+            self.shutdown = true;
+            return Ok(());
+        };
+        let req = match AuthRequest::decode(payload) {
+            Ok(req) => req,
+            Err(e) => {
+                let fail = AuthFail {
+                    reason: format!("bad auth request: {e}"),
+                };
+                let frame = self.session.seal_auth_fail(&fail.encode())?;
+                let _ = self.send_frame(&frame).await;
+                self.shutdown = true;
+                return Ok(());
+            }
+        };
+        if let Some(old) = self.auth_state.take() {
+            // On resume/re-auth release the previous lease first so the same
+            // device can reclaim its tunnel IP without hitting max_devices.
+            authenticator.release(&old.lease_id);
+        }
+        match authenticator.authorize(&req.token, req.requested_ip) {
+            Ok(grant) => {
+                let ok = AuthOk {
+                    assigned_ip: grant.assigned_ip,
+                    peer_ip: grant.peer_ip,
+                };
+                let frame = self.session.seal_auth_ok(&ok.encode())?;
+                self.send_frame(&frame).await?;
+                self.auth_state = Some(NodeAuthState {
+                    lease_id: grant.lease_id,
+                    pending_bytes: 0,
+                    last_flush: Instant::now(),
+                });
+            }
+            Err(reason) => {
+                if self.config.verbose {
+                    eprintln!("node: auth failed: {reason}");
+                }
+                let fail = AuthFail { reason };
+                let frame = self.session.seal_auth_fail(&fail.encode())?;
+                let _ = self.send_frame(&frame).await;
+                self.shutdown = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Spawn the node task for an already established ATP session.
     pub fn spawn(
         carrier: Box<dyn Carrier>,
@@ -564,6 +677,7 @@ impl Node {
             l3_offline_queue: Vec::new(),
             pending_pings: HashMap::new(),
             shutdown: false,
+            auth_state: None,
         };
         let task = tokio::spawn(async move {
             let verbose = node.config.verbose;
@@ -675,6 +789,15 @@ impl Node {
                 }
                 self.pump_outgoing().await?;
             }
+            let auth_due = self.auth_state.as_ref().is_some_and(|s| {
+                s.pending_bytes >= 64 * 1024 || s.last_flush.elapsed() >= Duration::from_secs(2)
+            });
+            if auth_due && self.flush_auth_usage() {
+                self.shutdown = true;
+            }
+            if self.shutdown {
+                break;
+            }
         }
         Ok(())
     }
@@ -683,6 +806,13 @@ impl Node {
         if self.carrier.take().is_some() {
             self.pending_pings.clear();
             self.carrier_lost_at = Some(Instant::now());
+            // Server-side sessions release their per-user lease as soon as the
+            // carrier disappears; a resumed ATTACH re-authenticates and gets a
+            // fresh lease (possibly the same tunnel IP). This keeps active
+            // device counts accurate and allows immediate manual reconnects.
+            if self.role == NodeRole::Server {
+                self.release_auth_lease();
+            }
             if let Some(tx) = &self.config.event_tx {
                 let _ = tx.send(NodeEvent::CarrierLost);
             }
@@ -802,6 +932,12 @@ impl Node {
                 // queued stream bytes have been transmitted and acknowledged.
             }
             NodeCmd::SendIp(packet) => {
+                if self.config.authenticator.is_some() && self.auth_state.is_none() {
+                    return Ok(());
+                }
+                if self.config.l3_enabled && self.auth_state.is_some() {
+                    self.note_usage(packet.len());
+                }
                 if self.config.verbose {
                     eprintln!(
                         "node: SendIp {} bytes (l3_enabled={}, carrier={})",
@@ -824,6 +960,9 @@ impl Node {
                 self.on_carrier_lost();
             }
             NodeCmd::Shutdown => {
+                if self.role == NodeRole::Client && self.carrier.is_some() {
+                    let _ = self.send_control(CtrlMsg::Logout).await;
+                }
                 self.shutdown = true;
             }
             NodeCmd::Ping { reply } => {
@@ -898,7 +1037,17 @@ impl Node {
                     self.send_frame(&frame).await?;
                 }
                 Inbound::Datagram { flow_id, payload } => {
+                    if self.config.authenticator.is_some() && self.auth_state.is_none() {
+                        let fail = AuthFail {
+                            reason: "authentication required".to_string(),
+                        };
+                        let frame = self.session.seal_auth_fail(&fail.encode())?;
+                        let _ = self.send_frame(&frame).await;
+                        self.shutdown = true;
+                        return Ok(());
+                    }
                     if self.config.l3_enabled && flow_id == L3_FLOW_ID {
+                        self.note_usage(payload.len());
                         if self.config.verbose {
                             eprintln!("node: l3 rx flow={flow_id} len={}", payload.len());
                         }
@@ -920,7 +1069,20 @@ impl Node {
                 }
                 Inbound::Ack(payload) => self.handle_ack(&payload).await?,
                 Inbound::Stream(payload) => self.handle_stream(&payload).await?,
-                Inbound::Control(payload) => self.handle_control(&payload).await?,
+                Inbound::Control(payload) => {
+                    if self.config.authenticator.is_some() && self.auth_state.is_none() {
+                        let fail = AuthFail {
+                            reason: "authentication required".to_string(),
+                        };
+                        let frame = self.session.seal_auth_fail(&fail.encode())?;
+                        let _ = self.send_frame(&frame).await;
+                        self.shutdown = true;
+                        return Ok(());
+                    }
+                    self.handle_control(&payload).await?;
+                }
+                Inbound::Auth(payload) => self.handle_auth(&payload).await?,
+                Inbound::AuthOk(_) | Inbound::AuthFail(_) => {}
             }
         }
         Ok(())
@@ -1070,6 +1232,12 @@ impl Node {
                     }
                 }
             }
+            CtrlMsg::Logout => {
+                if self.role == NodeRole::Server {
+                    self.release_auth_lease();
+                    self.shutdown = true;
+                }
+            }
         }
         Ok(())
     }
@@ -1109,6 +1277,12 @@ impl Node {
         self.streams
             .retain(|_, state| !(state.close_sent && state.sender.is_drained()));
         Ok(())
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.release_auth_lease();
     }
 }
 

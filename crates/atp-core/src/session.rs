@@ -28,6 +28,12 @@ pub enum Inbound {
     Pong(Vec<u8>),
     /// Control payload.
     Control(Vec<u8>),
+    /// Client -> server authentication request payload.
+    Auth(Vec<u8>),
+    /// Server -> client authentication success payload.
+    AuthOk(Vec<u8>),
+    /// Server -> client authentication failure payload.
+    AuthFail(Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -179,6 +185,18 @@ impl Session {
         self.seal_plain(FrameType::Ctrl, 0, None, payload)
     }
 
+    pub fn seal_auth(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.seal_plain(FrameType::Auth, 0, None, payload)
+    }
+
+    pub fn seal_auth_ok(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.seal_plain(FrameType::AuthOk, 0, None, payload)
+    }
+
+    pub fn seal_auth_fail(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.seal_plain(FrameType::AuthFail, 0, None, payload)
+    }
+
     /// Seal a FEC-protected block of datagrams: `k` data shards plus `r` parity
     /// shards (Reed-Solomon over GF(256)). Returns frames in send order: data
     /// shards first, parity shards last.
@@ -312,6 +330,9 @@ impl Session {
             FrameType::Ping => Ok(vec![Inbound::Ping(self.decrypt_frame(&frame)?)]),
             FrameType::Pong => Ok(vec![Inbound::Pong(self.decrypt_frame(&frame)?)]),
             FrameType::Ctrl => Ok(vec![Inbound::Control(self.decrypt_frame(&frame)?)]),
+            FrameType::Auth => Ok(vec![Inbound::Auth(self.decrypt_frame(&frame)?)]),
+            FrameType::AuthOk => Ok(vec![Inbound::AuthOk(self.decrypt_frame(&frame)?)]),
+            FrameType::AuthFail => Ok(vec![Inbound::AuthFail(self.decrypt_frame(&frame)?)]),
             FrameType::KeyUpdate => {
                 let _ = self.decrypt_frame(&frame)?;
                 Ok(Vec::new())

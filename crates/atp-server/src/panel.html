@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Allotrope · Панель</title>
+<style>
+:root{
+  --bg:#0b0f14; --panel:#111823; --panel-2:#0e141c; --border:#1e293b; --border-soft:#172130;
+  --text:#f2f5f9; --muted:#8a94a6; --muted-2:#5f6b7d; --accent:#4f8cff; --green:#22c58b;
+  --red:#ff6b6b; --yellow:#ffb020; --radius:16px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,"Helvetica Neue",Arial,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden}
+body{background:radial-gradient(1000px 500px at 85% -10%,rgba(79,140,255,.13),transparent 60%),var(--bg);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.5;-webkit-font-smoothing:antialiased}
+button,input{font-family:inherit}
+button{cursor:pointer}
+a{color:var(--accent);text-decoration:none}
+.hidden{display:none!important}
+code{font-family:var(--mono);font-size:.86em;background:var(--panel);border:1px solid var(--border-soft);border-radius:6px;padding:1px 6px;color:#d7e3fb}
+
+/* login */
+.login-wrap{min-height:100vh;display:grid;place-items:center;padding:24px}
+.login-card{width:min(100%,390px);background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--border-soft);border-radius:22px;padding:28px;box-shadow:0 30px 80px rgba(0,0,0,.45)}
+.brand{font-size:21px;font-weight:800;letter-spacing:-.02em;display:flex;align-items:center;gap:8px}
+.brand span{font-weight:500;font-size:12px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;border:1px solid var(--border);border-radius:999px;padding:2px 8px}
+.sub{color:var(--muted);font-size:13.5px;margin:8px 0 18px}
+.input{width:100%;background:#0a0e14;border:1px solid var(--border);border-radius:12px;padding:12px 13px;color:var(--text);font-size:14px;outline:none;transition:border-color .15s}
+.input:focus{border-color:#3b5b8f}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid var(--border);background:var(--panel);color:var(--text);border-radius:11px;padding:9px 13px;font-size:13px;font-weight:600;transition:.15s;white-space:nowrap}
+.btn:hover{border-color:#34455f;transform:translateY(-1px)}
+.btn.primary{background:linear-gradient(105deg,#4f8cff,#6b6cff);border-color:rgba(255,255,255,.14);color:#fff;box-shadow:0 12px 30px rgba(79,140,255,.22)}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.danger{color:#ffb3b3;border-color:rgba(255,107,107,.28);background:rgba(255,107,107,.08)}
+.btn.green{color:#8ef0c8;border-color:rgba(34,197,139,.28);background:rgba(34,197,139,.08)}
+.btn.small{padding:6px 9px;font-size:12px;border-radius:9px}
+.btn.full{width:100%;padding:12px 14px;font-size:14px}
+.login-card .btn.full{margin-top:12px}
+.error{color:var(--red);font-size:12.5px;margin-top:10px;min-height:18px}
+.hint{color:var(--muted-2);font-size:12px;margin-top:14px;line-height:1.6}
+
+/* app */
+header.top{position:sticky;top:0;z-index:20;background:rgba(11,15,20,.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--border-soft)}
+.top-inner{max-width:1120px;margin:0 auto;padding:12px 18px;display:flex;align-items:center;gap:14px}
+.server-pill{margin-left:auto;display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;border:1px solid var(--border-soft);border-radius:999px;padding:5px 10px;background:var(--panel);max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 8px rgba(34,197,139,.8);flex:none}
+main{max-width:1120px;margin:0 auto;padding:26px 18px 60px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:22px}
+.stat{border:1px solid var(--border-soft);background:linear-gradient(180deg,var(--panel),var(--panel-2));border-radius:14px;padding:13px 14px}
+.stat .k{font:10px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted-2)}
+.stat .v{font-size:21px;font-weight:750;letter-spacing:-.02em;margin-top:2px}
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 14px}
+.toolbar h1{font-size:22px;margin:0;letter-spacing:-.02em}
+.empty{border:1px dashed var(--border);border-radius:18px;padding:34px 20px;text-align:center;color:var(--muted)}
+.users{display:grid;gap:14px}
+.user-card{border:1px solid var(--border-soft);background:linear-gradient(180deg,rgba(17,24,35,.92),rgba(10,15,22,.92));border-radius:18px;padding:17px;overflow:hidden}
+.user-card.off{opacity:.72}
+.user-head{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.user-name{font-size:17px;font-weight:700;letter-spacing:-.01em;overflow-wrap:anywhere}
+.badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.badge{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border-radius:999px;padding:3px 8px;border:1px solid var(--border);color:var(--muted);background:var(--panel)}
+.badge.ok{color:#8ef0c8;border-color:rgba(34,197,139,.25);background:rgba(34,197,139,.09)}
+.badge.warn{color:#ffd28a;border-color:rgba(255,176,32,.25);background:rgba(255,176,32,.09)}
+.badge.bad{color:#ffb3b3;border-color:rgba(255,107,107,.25);background:rgba(255,107,107,.09)}
+.user-actions{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
+.meta{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr);gap:12px;margin-top:14px}
+.meta-cell{border:1px solid var(--border-soft);border-radius:12px;padding:10px 12px;background:rgba(11,15,20,.45);min-width:0}
+.meta-cell .label{font:10px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted-2);margin-bottom:4px}
+.meta-cell .value{font-size:13px;color:#d7e3fb;overflow-wrap:anywhere}
+.bar{height:6px;border-radius:999px;background:#0a0f16;border:1px solid var(--border-soft);overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--green),var(--accent));border-radius:999px;min-width:2px}
+.bar.over i{background:linear-gradient(90deg,var(--yellow),var(--red))}
+.keybox{margin-top:12px;border:1px solid var(--border-soft);border-radius:12px;background:#080c11;padding:11px 12px}
+.keybox-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:7px}
+.keybox-top .label{font:10px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted-2);margin-right:auto}
+.keytext{font:11px/1.55 var(--mono);color:#c5cedd;word-break:break-all;max-height:76px;overflow:auto}
+.keybox-btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
+.subkeys{color:var(--muted-2);font-size:11px;margin-top:6px}
+.muted{color:var(--muted)}
+.mono{font-family:var(--mono);font-size:12px}
+
+/* modal */
+.modal{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:18px;background:rgba(4,7,11,.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);overflow:auto}
+.modal-card{width:min(100%,470px);max-height:calc(100vh - 36px);overflow:auto;border:1px solid var(--border);border-radius:20px;background:linear-gradient(180deg,var(--panel),var(--panel-2));box-shadow:0 35px 90px rgba(0,0,0,.6);padding:22px}
+.modal-card h2{font-size:19px;margin:0 0 14px;letter-spacing:-.02em}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;font-weight:600}
+.field .help{font-size:11px;color:var(--muted-2);margin-top:4px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap}
+.qr-wrap{display:grid;place-items:center;background:#f2f5f9;border-radius:14px;padding:12px;margin:10px 0 12px}
+.qr-wrap svg{width:min(100%,260px);height:auto;display:block}
+.qr-key{font:11px/1.55 var(--mono);color:#c5cedd;word-break:break-all;background:#080c11;border:1px solid var(--border-soft);border-radius:12px;padding:10px 12px;max-height:120px;overflow:auto;margin-bottom:10px}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(16px);z-index:80;background:#111823;border:1px solid var(--border);color:var(--text);border-radius:12px;padding:10px 14px;font-size:13px;box-shadow:0 18px 50px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.2s}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media (max-width:760px){
+  .top-inner{padding:10px 14px;gap:8px;flex-wrap:wrap}
+  .server-pill{order:3;margin-left:0;max-width:100%;flex:1 1 100%}
+  main{padding:18px 14px 46px}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stat .v{font-size:19px}
+  .toolbar h1{font-size:20px}
+  .user-card{padding:14px;border-radius:16px}
+  .user-actions{margin-left:0;width:100%}
+  .meta{grid-template-columns:1fr}
+  .row2{grid-template-columns:1fr}
+  .modal-card{padding:18px;border-radius:17px}
+  .btn{padding:8px 11px;font-size:12.5px}
+}
+</style>
+</head>
+<body>
+<div id="login" class="login-wrap">
+  <form id="loginForm" class="login-card">
+    <div class="brand">Allotrope <span>panel</span></div>
+    <div class="sub">Введите админ-токен, чтобы управлять пользователями и ключами.</div>
+    <input id="tokenInput" class="input" type="password" autocomplete="off" placeholder="admin token">
+    <button class="btn primary full" type="submit">Войти</button>
+    <div id="loginError" class="error"></div>
+    <div class="hint">Токен лежит на сервере:<br><code>sudo cat /etc/allotrope/panel.token</code><br>Панель слушает только <code>127.0.0.1:8088</code> — открывай через SSH-туннель.</div>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header class="top">
+    <div class="top-inner">
+      <div class="brand">Allotrope <span>panel</span></div>
+      <div class="server-pill"><span class="dot"></span><span id="serverLabel">—</span></div>
+      <button class="btn small" id="refreshBtn" type="button">Обновить</button>
+      <button class="btn small" id="logoutBtn" type="button">Выйти</button>
+    </div>
+  </header>
+  <main>
+    <div class="stats" id="stats"></div>
+    <div class="toolbar">
+      <h1>Пользователи</h1>
+      <button class="btn primary" id="addBtn" type="button">+ Пользователь</button>
+    </div>
+    <div id="users" class="users"></div>
+  </main>
+</div>
+
+<div id="editModal" class="modal hidden">
+  <form id="editForm" class="modal-card">
+    <h2 id="editTitle">Новый пользователь</h2>
+    <input type="hidden" id="editId">
+    <div class="field">
+      <label for="editName">Имя</label>
+      <input class="input" id="editName" required maxlength="64" placeholder="alice">
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label for="editQuota">Лимит трафика, ГБ</label>
+        <input class="input" id="editQuota" type="number" min="0" step="0.1" placeholder="без лимита">
+        <div class="help">Пусто = без лимита</div>
+      </div>
+      <div class="field">
+        <label for="editDevices">Устройств одновременно</label>
+        <input class="input" id="editDevices" type="number" min="1" max="1000" step="1" value="3">
+      </div>
+    </div>
+    <div class="field">
+      <label for="editExpires">Действует до</label>
+      <input class="input" id="editExpires" type="date">
+      <div class="help">Пусто = бессрочно</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="editCancel">Отмена</button>
+      <button class="btn primary" type="submit">Сохранить</button>
+    </div>
+  </form>
+</div>
+
+<div id="qrModal" class="modal hidden">
+  <div class="modal-card">
+    <h2 id="qrTitle">Ключ пользователя</h2>
+    <div class="qr-wrap" id="qrBox"></div>
+    <div class="qr-key" id="qrKey"></div>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="qrCopy">Копировать ключ</button>
+      <button class="btn primary" type="button" id="qrClose">Готово</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem('atp_panel_token') || '';
+let users = [];
+let serverInfo = null;
+let toastTimer = null;
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' Б';
+  const units = ['КБ','МБ','ГБ','ТБ'];
+  let v = n;
+  let i = -1;
+  do { v /= 1024; i++; } while (v >= 1024 && i < units.length - 1);
+  return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + units[i];
+}
+function fmtDate(unix) {
+  if (!unix) return 'бессрочно';
+  const d = new Date(unix * 1000);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('ru-RU', {day:'2-digit', month:'2-digit', year:'numeric'});
+}
+function fmtDateTime(unix) {
+  if (!unix) return '—';
+  const d = new Date(unix * 1000);
+  return d.toLocaleString('ru-RU', {day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit'});
+}
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+async function api(path, options = {}) {
+  const headers = {'Authorization': 'Bearer ' + token};
+  if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  if (res.status === 401) {
+    logout();
+    throw new Error('unauthorized');
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok || !data || data.ok === false) {
+    throw new Error((data && data.error) || ('HTTP ' + res.status));
+  }
+  return data;
+}
+function logout() {
+  token = '';
+  localStorage.removeItem('atp_panel_token');
+  $('app').classList.add('hidden');
+  $('login').classList.remove('hidden');
+  $('tokenInput').value = '';
+  $('loginError').textContent = '';
+}
+function copyText(text, okMsg) {
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    ta.remove();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(okMsg || 'Скопировано')).catch(() => { fallback(); toast(okMsg || 'Скопировано'); });
+  } else {
+    fallback(); toast(okMsg || 'Скопировано');
+  }
+}
+function userStatus(u) {
+  const now = Math.floor(Date.now() / 1000);
+  if (!u.enabled) return {text:'выключен', cls:'bad'};
+  if (u.expires_at && u.expires_at <= now) return {text:'истёк', cls:'bad'};
+  if (u.quota_bytes != null && u.used_bytes >= u.quota_bytes) return {text:'лимит', cls:'warn'};
+  return {text:'активен', cls:'ok'};
+}
+function render() {
+  const now = Math.floor(Date.now() / 1000);
+  const activeUsers = users.filter(u => u.enabled && (!u.expires_at || u.expires_at > now)).length;
+  const activeLeases = users.reduce((a, u) => a + (u.active_leases || 0), 0);
+  const totalUsed = users.reduce((a, u) => a + (u.used_bytes || 0), 0);
+  $('stats').innerHTML = [
+    ['Пользователей', users.length],
+    ['Активных', activeUsers],
+    ['Устройств онлайн', activeLeases],
+    ['Трафика всего', fmtBytes(totalUsed)],
+  ].map(([k,v]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+
+  if (!users.length) {
+    $('users').innerHTML = '<div class="empty">Пока нет пользователей. Нажми «+ Пользователь», чтобы создать первый ключ.</div>';
+    return;
+  }
+  $('users').innerHTML = users.map((u) => {
+    const st = userStatus(u);
+    const key = u.full_key || '';
+    const keysCount = (u.keys || []).filter(k => !k.revoked_at).length;
+    const quota = u.quota_bytes;
+    const pct = quota && quota > 0 ? Math.min(100, Math.round((u.used_bytes / quota) * 100)) : 0;
+    const over = quota != null && u.used_bytes >= quota;
+    const quotaText = quota == null ? `${fmtBytes(u.used_bytes)} / без лимита` : `${fmtBytes(u.used_bytes)} / ${fmtBytes(quota)} · ${pct}%`;
+    return `<article class="user-card ${u.enabled ? '' : 'off'}" data-id="${u.id}">
+      <div class="user-head">
+        <div>
+          <div class="user-name">${esc(u.name)}</div>
+          <div class="badges">
+            <span class="badge ${st.cls}">${st.text}</span>
+            <span class="badge">${u.max_devices} устр.</span>
+            <span class="badge">до ${esc(fmtDate(u.expires_at))}</span>
+          </div>
+        </div>
+        <div class="user-actions">
+          <button class="btn small ${u.enabled ? '' : 'green'}" data-action="toggle">${u.enabled ? 'Выключить' : 'Включить'}</button>
+          <button class="btn small" data-action="edit">Изменить</button>
+          <button class="btn small" data-action="reset">Сбросить трафик</button>
+          <button class="btn small" data-action="kick">Кик</button>
+          <button class="btn small danger" data-action="delete">Удалить</button>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="meta-cell">
+          <div class="label">Трафик</div>
+          <div class="value">${esc(quotaText)}</div>
+          <div class="bar ${over ? 'over' : ''}"><i style="width:${quota ? pct : 0}%"></i></div>
+        </div>
+        <div class="meta-cell">
+          <div class="label">Устройства</div>
+          <div class="value">${u.active_leases || 0} / ${u.max_devices} онлайн</div>
+        </div>
+        <div class="meta-cell">
+          <div class="label">Последняя активность</div>
+          <div class="value">${esc(fmtDateTime((u.keys || []).filter(k => !k.revoked_at).map(k => k.last_used_at).filter(Boolean).sort().pop()))}</div>
+        </div>
+      </div>
+      <div class="keybox">
+        <div class="keybox-top">
+          <span class="label">Ключ подписки</span>
+          ${keysCount > 1 ? `<span class="badge">${keysCount} активных</span>` : ''}
+        </div>
+        <div class="keytext">${esc(key || 'ключ недоступен — перевыпусти')}</div>
+        <div class="keybox-btns">
+          ${key ? `<button class="btn small" data-action="copy">Копировать</button>
+          <button class="btn small" data-action="qr">QR</button>` : ''}
+          <button class="btn small" data-action="rekey">Перевыпустить ключ</button>
+        </div>
+      </div>
+    </article>`;
+  }).join('');
+}
+async function loadState() {
+  const data = await api('/api/state');
+  users = data.users || [];
+  serverInfo = data.server || null;
+  $('serverLabel').textContent = serverInfo ? `${serverInfo.name || 'Allotrope'} · ${serverInfo.host || ''}` : 'Allotrope';
+  $('login').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  render();
+}
+function openEdit(user) {
+  $('editId').value = user ? user.id : '';
+  $('editTitle').textContent = user ? 'Изменить пользователя' : 'Новый пользователь';
+  $('editName').value = user ? user.name : '';
+  if (user) {
+    $('editQuota').value = user.quota_bytes != null ? (user.quota_bytes / (1024 ** 3)).toFixed(2).replace(/\.00$/, '') : '';
+    $('editDevices').value = user.max_devices || 1;
+    if (user.expires_at) {
+      const d = new Date(user.expires_at * 1000);
+      const pad = (n) => String(n).padStart(2, '0');
+      $('editExpires').value = `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+    } else {
+      $('editExpires').value = '';
+    }
+  } else {
+    $('editQuota').value = '';
+    $('editDevices').value = 3;
+    $('editExpires').value = '';
+  }
+  $('editModal').classList.remove('hidden');
+  setTimeout(() => $('editName').focus(), 20);
+}
+function closeEdit() { $('editModal').classList.add('hidden'); }
+async function showQr(user) {
+  if (!user || !user.full_key) { toast('Нет активного ключа'); return; }
+  try {
+    const data = await api('/api/qr', {method: 'POST', body: {text: user.full_key}});
+    $('qrTitle').textContent = 'Ключ · ' + user.name;
+    $('qrBox').innerHTML = data.svg;
+    $('qrKey').textContent = user.full_key;
+    $('qrModal').classList.remove('hidden');
+  } catch (e) { toast(e.message); }
+}
+function closeQr() { $('qrModal').classList.add('hidden'); }
+
+$('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const value = $('tokenInput').value.trim();
+  if (!value) { $('loginError').textContent = 'Введи токен'; return; }
+  token = value;
+  try {
+    await loadState();
+    localStorage.setItem('atp_panel_token', token);
+  } catch (err) {
+    token = '';
+    $('loginError').textContent = err.message === 'unauthorized' ? 'Неверный токен' : err.message;
+  }
+});
+$('logoutBtn').addEventListener('click', logout);
+$('refreshBtn').addEventListener('click', () => loadState().then(() => toast('Обновлено')).catch(e => toast(e.message)));
+$('addBtn').addEventListener('click', () => openEdit(null));
+$('editCancel').addEventListener('click', closeEdit);
+$('editModal').addEventListener('click', (e) => { if (e.target === $('editModal')) closeEdit(); });
+$('qrClose').addEventListener('click', closeQr);
+$('qrModal').addEventListener('click', (e) => { if (e.target === $('qrModal')) closeQr(); });
+$('qrCopy').addEventListener('click', () => copyText($('qrKey').textContent, 'Ключ скопирован'));
+
+$('editForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = $('editId').value;
+  const name = $('editName').value.trim();
+  if (!name) { toast('Введи имя'); return; }
+  const quotaRaw = $('editQuota').value.trim();
+  const quota_bytes = quotaRaw === '' ? null : Math.round(parseFloat(quotaRaw) * (1024 ** 3));
+  if (quotaRaw !== '' && (!isFinite(quota_bytes) || quota_bytes < 0)) { toast('Некорректный лимит'); return; }
+  const max_devices = Math.max(1, parseInt($('editDevices').value || '1', 10) || 1);
+  const expRaw = $('editExpires').value;
+  let expires_at = null;
+  if (expRaw) {
+    const t = new Date(expRaw + 'T23:59:59').getTime();
+    if (!isNaN(t)) expires_at = Math.floor(t / 1000);
+  }
+  try {
+    if (id) {
+      await api(`/api/users/${id}/update`, {method: 'POST', body: {name, quota_bytes, expires_at, max_devices}});
+      closeEdit();
+      await loadState();
+      toast('Сохранено');
+    } else {
+      const data = await api('/api/users', {method: 'POST', body: {name, quota_bytes, expires_at, max_devices}});
+      closeEdit();
+      await loadState();
+      const u = (data.user && users.find(x => x.id === data.user.id)) || data.user;
+      toast('Пользователь создан');
+      if (u && u.full_key) showQr(u);
+    }
+  } catch (err) { toast(err.message); }
+});
+
+$('users').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const card = btn.closest('.user-card');
+  if (!card) return;
+  const id = Number(card.dataset.id);
+  const user = users.find(u => u.id === id);
+  if (!user) return;
+  const action = btn.dataset.action;
+  try {
+    if (action === 'copy') {
+      copyText(user.full_key || '', 'Ключ скопирован');
+    } else if (action === 'qr') {
+      showQr(user);
+    } else if (action === 'edit') {
+      openEdit(user);
+    } else if (action === 'toggle') {
+      await api(`/api/users/${id}/update`, {method: 'POST', body: {enabled: !user.enabled}});
+      await loadState();
+      toast(user.enabled ? 'Пользователь выключен' : 'Пользователь включён');
+    } else if (action === 'reset') {
+      if (!confirm(`Сбросить счётчик трафика для «${user.name}»?`)) return;
+      await api(`/api/users/${id}/reset-usage`, {method: 'POST', body: {}});
+      await loadState();
+      toast('Трафик сброшен');
+    } else if (action === 'kick') {
+      await api(`/api/users/${id}/kick`, {method: 'POST', body: {}});
+      await loadState();
+      toast('Активные сессии отключены');
+    } else if (action === 'rekey') {
+      if (!confirm(`Перевыпустить ключ для «${user.name}»? Старый ключ перестанет работать.`)) return;
+      const data = await api(`/api/users/${id}/rekey`, {method: 'POST', body: {}});
+      await loadState();
+      const updated = users.find(u => u.id === id) || data.user;
+      toast('Ключ перевыпущен');
+      if (updated) showQr(updated);
+    } else if (action === 'delete') {
+      if (!confirm(`Удалить пользователя «${user.name}» и все его ключи?`)) return;
+      await api(`/api/users/${id}`, {method: 'DELETE'});
+      await loadState();
+      toast('Пользователь удалён');
+    }
+  } catch (err) { toast(err.message); }
+});
+
+(async () => {
+  if (!token) { $('login').classList.remove('hidden'); return; }
+  try { await loadState(); }
+  catch (e) { logout(); }
+})();
+</script>
+</body>
+</html>

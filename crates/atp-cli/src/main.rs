@@ -56,6 +56,8 @@ enum Command {
     ProfileKey(ProfileKeyArgs),
     /// Merge several `ATP1-...` keys (or files with keys) into one multi-server subscription.
     ProfileMerge(ProfileMergeArgs),
+    /// Initialize multi-user DB and print/update the owner subscription key (idempotent).
+    PanelInit(PanelInitArgs),
     /// Update the installed Linux server to the latest release and restart services.
     Update,
     /// Run the privileged desktop helper daemon (macOS menu-bar app backend).
@@ -116,6 +118,9 @@ struct ProfileKeyArgs {
     /// Optional expiry hint as Unix timestamp seconds (key v3 metadata).
     #[arg(long)]
     expires_at: Option<u64>,
+    /// Optional maximum simultaneous devices/sessions (key v3 metadata).
+    #[arg(long)]
+    max_devices: Option<u16>,
 }
 
 #[derive(Args, Debug)]
@@ -129,6 +134,34 @@ struct ProfileMergeArgs {
     /// Subscription keys (`ATP1-...`) or paths to files containing one or more keys.
     #[arg(required = true, value_name = "KEY_OR_FILE")]
     keys: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct PanelInitArgs {
+    /// Users SQLite database path.
+    #[arg(long)]
+    users_db: PathBuf,
+    /// Hex-encoded 32-byte server identity seed.
+    #[arg(long)]
+    seed: String,
+    /// Carrier name for the user DB lease pool (`tls` or `media`).
+    #[arg(long, default_value = "tls")]
+    carrier: String,
+    /// Server-side tunnel IPv4 address (e.g. 10.7.0.1 or 10.8.0.1).
+    #[arg(long, default_value = "10.7.0.1")]
+    tun_address: String,
+    /// Template subscription key used to build the owner's user key.
+    #[arg(long)]
+    profile_key_file: PathBuf,
+    /// Owner user name when creating the DB.
+    #[arg(long, default_value = "owner")]
+    name: String,
+    /// Max simultaneous devices for the owner key.
+    #[arg(long, default_value_t = 16)]
+    max_devices: i64,
+    /// Where to write the resulting owner subscription key (optional).
+    #[arg(long)]
+    output: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -192,6 +225,21 @@ struct ServerArgs {
     /// Media-carrier shaping profile: `plain`, `voice` or `video`.
     #[arg(long, default_value = "plain")]
     media_profile: String,
+    /// Enable multi-user auth/quotas using this SQLite database (required for panel).
+    #[arg(long)]
+    users_db: Option<PathBuf>,
+    /// Subscription key template used by the panel to generate user keys.
+    #[arg(long, default_value = "/etc/allotrope/subscription.txt")]
+    profile_key_file: PathBuf,
+    /// Bind the built-in admin panel here (recommended: 127.0.0.1:8088).
+    #[arg(long)]
+    panel_bind: Option<String>,
+    /// Admin bearer token for the panel (overrides --panel-token-file).
+    #[arg(long)]
+    panel_token: Option<String>,
+    /// File where the panel admin token is stored/read (chmod 600).
+    #[arg(long, default_value = "/etc/allotrope/panel.token")]
+    panel_token_file: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -344,13 +392,18 @@ async fn main() -> Result<()> {
                 None => None,
             };
             let carrier = args.carrier.to_ascii_lowercase();
-            let exit_l3 = if let Some(addr_str) = args.tun_address.as_deref() {
+            let tun_local = match args.tun_address.as_deref() {
+                Some(addr_str) => Some(
+                    addr_str
+                        .parse::<Ipv4Addr>()
+                        .with_context(|| format!("invalid --tun-address {addr_str}"))?,
+                ),
+                None => None,
+            };
+            let exit_l3 = if let Some(local) = tun_local {
                 if carrier == "udp" {
                     bail!("--tun-address requires --carrier tls or media");
                 }
-                let local: Ipv4Addr = addr_str
-                    .parse()
-                    .with_context(|| format!("invalid --tun-address {addr_str}"))?;
                 let peer: Ipv4Addr = args
                     .tun_peer
                     .parse()
@@ -371,6 +424,50 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+
+            let authenticator: Option<atp_node::auth::SharedAuthenticator> =
+                if let Some(db_path) = args.users_db.as_deref() {
+                    if carrier == "udp" {
+                        bail!("--users-db requires --carrier tls or media");
+                    }
+                    let seed_bytes =
+                        seed.ok_or_else(|| anyhow!("--seed is required when --users-db is set"))?;
+                    let local = tun_local.unwrap_or_else(|| {
+                        if carrier == "media" {
+                            Ipv4Addr::new(10, 8, 0, 1)
+                        } else {
+                            Ipv4Addr::new(10, 7, 0, 1)
+                        }
+                    });
+                    let auth = Arc::new(atp_server::users::AuthService::new(
+                        db_path, seed_bytes, &carrier, local,
+                    )?);
+                    if let Some(bind) = args.panel_bind.as_deref() {
+                        let content = std::fs::read_to_string(&args.profile_key_file)
+                            .with_context(|| {
+                                format!(
+                                    "cannot read --profile-key-file {}",
+                                    args.profile_key_file.display()
+                                )
+                            })?;
+                        let template = profile::Profile::decode(&content)
+                            .context("invalid --profile-key-file (expected ATP1-... key)")?;
+                        atp_server::panel::spawn_panel(
+                            bind,
+                            args.panel_token.clone(),
+                            &args.panel_token_file,
+                            auth.clone(),
+                            template,
+                        )?;
+                    }
+                    Some(auth)
+                } else {
+                    if args.panel_bind.is_some() {
+                        bail!("--panel-bind requires --users-db");
+                    }
+                    None
+                };
+
             match carrier.as_str() {
                 "udp" => server::run_udp(&args.bind, seed, args.verbose).await,
                 "tls" => {
@@ -386,8 +483,9 @@ async fn main() -> Result<()> {
                         args.verbose,
                         cert,
                         key,
-                        args.ws_path,
+                        args.ws_path.clone(),
                         exit_l3,
+                        authenticator,
                     )
                     .await
                 }
@@ -399,9 +497,17 @@ async fn main() -> Result<()> {
                                 args.media_profile
                             )
                         })?;
-                    server::run_media(&args.bind, seed, args.verbose, exit_l3, shaping).await
+                    server::run_media(
+                        &args.bind,
+                        seed,
+                        args.verbose,
+                        exit_l3,
+                        shaping,
+                        authenticator,
+                    )
+                    .await
                 }
-                other => bail!("unknown --carrier {other:?}; expected `udp`, `tls` or `media`"),
+                other => bail!("unknown carrier {other:?}; expected `udp`, `tls` or `media`"),
             }
         }
         Command::Ping(args) => {
@@ -499,6 +605,7 @@ async fn main() -> Result<()> {
                 || args.key_id.is_some()
                 || args.quota_bytes.is_some()
                 || args.expires_at.is_some()
+                || args.max_devices.is_some()
             {
                 srv.auth = Some(profile::AuthProfile {
                     token: args.auth_token,
@@ -507,6 +614,7 @@ async fn main() -> Result<()> {
                     key_id: args.key_id,
                     quota_bytes: args.quota_bytes,
                     expires_at: args.expires_at,
+                    max_devices: args.max_devices,
                 });
             }
             let key = p.encode()?;
@@ -559,9 +667,70 @@ async fn main() -> Result<()> {
             println!("{key}");
             Ok(())
         }
+        Command::PanelInit(args) => run_panel_init(args),
         Command::Update => run_update(),
         Command::Helper(args) => helper::run_helper(&args.socket).await,
     }
+}
+
+fn run_panel_init(args: PanelInitArgs) -> Result<()> {
+    let seed = parse_hex32(&args.seed).context("invalid --seed")?;
+    let local: Ipv4Addr = args
+        .tun_address
+        .parse()
+        .with_context(|| format!("invalid --tun-address {}", args.tun_address))?;
+    let template_text = std::fs::read_to_string(&args.profile_key_file)
+        .with_context(|| format!("cannot read {}", args.profile_key_file.display()))?;
+    let template = profile::Profile::decode(&template_text)
+        .context("invalid --profile-key-file (expected ATP1-... key)")?;
+    let auth = atp_server::users::AuthService::new(&args.users_db, seed, &args.carrier, local)?;
+    let users = auth.list_users()?;
+    let key = if users.is_empty() {
+        let uid = auth.create_user(&args.name, None, None, args.max_devices)?;
+        auth.create_key(uid, Some("owner"))?;
+        let user = auth.get_user(uid)?;
+        let rec = user
+            .keys
+            .iter()
+            .rev()
+            .find(|k| k.revoked_at.is_none())
+            .cloned()
+            .ok_or_else(|| anyhow!("owner key was not created"))?;
+        auth.generate_subscription_key(&template, &user, &rec)?
+    } else if template
+        .servers
+        .first()
+        .and_then(|s| s.auth_token())
+        .is_some()
+    {
+        template_text.trim().to_string()
+    } else {
+        let user = users
+            .iter()
+            .find(|u| u.name == args.name)
+            .cloned()
+            .or_else(|| users.first().cloned())
+            .ok_or_else(|| anyhow!("no users found"))?;
+        let rec = user
+            .keys
+            .iter()
+            .rev()
+            .find(|k| k.revoked_at.is_none())
+            .cloned()
+            .ok_or_else(|| anyhow!("user {:?} has no active key", user.name))?;
+        auth.generate_subscription_key(&template, &user, &rec)?
+    };
+    if let Some(path) = &args.output {
+        std::fs::write(path, format!("{key}\n"))
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    println!("{key}");
+    Ok(())
 }
 
 /// Update an installed Allotrope Linux server: fetch the latest installer
