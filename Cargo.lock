@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "atp-android"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "atp-client",
  "atp-node",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "atp-carriers"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "atp-cli"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "atp-client"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "atp-core"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "atp-node"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "atp-profile"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "atp-server"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -1,6 +1,6 @@
 # Клиенты Allotrope
 
-- [`macos/`](macos/) — минималистичный menu-bar клиент (SwiftUI/AppKit) + привилегированный helper.
+- [`macos/`](macos/) — минималистичный menu-bar клиент (SwiftUI/AppKit) + привилегированный helper. Собирается как универсальный бинарник (Apple Silicon + Intel) для macOS 11 Big Sur+ и упаковывается в DMG (`Allotrope-macOS.dmg`) с фирменным фоном.
 - [`android/`](android/) — минималистичный VpnService-клиент (Java + Rust JNI-ядро).
 
 Оба клиента используют один и тот же **ключ подписки** формата `ATP1-…`

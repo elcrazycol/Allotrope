@@ -20,12 +20,22 @@
   handshake и живой пинг через ATP PING/PONG.
 - Повторные подключения/отключения происходят без запроса пароля.
 
-## Сборка и запуск
+## Сборка и упаковка
 
 ```bash
 ./build.sh
 open build/Allotrope.app
 ```
+
+Скрипт собирает универсальное приложение (`arm64 + x86_64`) с `LSMinimumSystemVersion=11.0`
+(macOS 11 Big Sur и новее), встраивает универсальный `atp`, подписывает ad-hoc и автоматически создаёт:
+
+- `dist/Allotrope-macOS.dmg` — установочный образ с фоном `Resources/dmg-background.jpeg`, иконкой приложения в левой зоне и ярлыком Applications справа;
+- `dist/Allotrope-macOS.dmg.sha256` — контрольная сумма;
+- `dist/Allotrope-macOS.zip` — резервный архив на случай проблем с DMG.
+
+DMG-скрипт: `./make-dmg.sh build/Allotrope.app Resources/dmg-background.jpeg dist/Allotrope-macOS.dmg`.
+Те же шаги автоматически выполняются в GitHub Actions на каждый тег `v*` и загружаются в релиз.
 
 Ключ подписки: `certs/subscription.txt` (в корне репозитория, генерируется
 `atp profile-key`). Приложение ad-hoc подписано; для распространения нужен

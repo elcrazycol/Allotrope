@@ -1,6 +1,39 @@
 import AppKit
 import SwiftUI
 
+// Compatibility helpers for older macOS releases (back to Big Sur 11).
+extension Color {
+    static func mac(_ nsColor: NSColor) -> Color {
+        if #available(macOS 12.0, *) {
+            return Color(nsColor: nsColor)
+        }
+        let c = nsColor.usingColorSpace(.sRGB) ?? nsColor.usingColorSpace(.deviceRGB) ?? nsColor
+        return Color(red: Double(c.redComponent), green: Double(c.greenComponent), blue: Double(c.blueComponent), opacity: Double(c.alphaComponent))
+    }
+}
+
+private struct HiddenScrollBackground: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 13.0, *) {
+            content.scrollContentBackground(.hidden)
+        } else {
+            content
+        }
+    }
+}
+
+private struct HiddenMenuIndicator: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 12.0, *) {
+            content.menuIndicator(.hidden)
+        } else {
+            content
+        }
+    }
+}
+
 struct MenuBarView: View {
     @ObservedObject var model: AppModel
     var onSettings: () -> Void
@@ -16,7 +49,7 @@ struct MenuBarView: View {
             HStack(spacing: 6) {
                 Image(systemName: "server.rack")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundColor(.secondary)
                 Text(model.servers.isEmpty ? model.currentServerLabel : model.servers[0].name)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
@@ -51,7 +84,7 @@ struct MenuBarView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "server.rack")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.secondary)
                     Text(model.currentServerLabel + "  \u{25BE}")
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
@@ -62,7 +95,7 @@ struct MenuBarView: View {
                 }
             }
             .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
+            .modifier(HiddenMenuIndicator())
         }
     }
 
@@ -90,7 +123,7 @@ struct MenuBarView: View {
                         .font(.system(size: 14, weight: .semibold))
                     Text(model.busy && !model.isOn ? "Запуск…" : model.statusTitle)
                         .font(.system(size: 12))
-                        .foregroundStyle(statusColor)
+                        .foregroundColor(statusColor)
                 }
                 Spacer(minLength: 8)
                 Toggle("", isOn: Binding(
@@ -110,7 +143,7 @@ struct MenuBarView: View {
             if !model.metaLine.isEmpty {
                 Text(model.metaLine)
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundColor(.secondary)
                     .lineLimit(2)
             }
 
@@ -122,7 +155,7 @@ struct MenuBarView: View {
                         Label(model.subRefreshing ? "Обновление…" : "Обновить подписку",
                               systemImage: "arrow.triangle.2.circlepath")
                             .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
                     .disabled(model.subRefreshing)
@@ -134,15 +167,15 @@ struct MenuBarView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.secondary)
                     if let rtt = model.status.rtt_ms {
                         Text("Пинг \(Int(rtt.rounded())) мс")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     } else {
                         Text("Измеряем пинг…")
                             .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     }
                     Spacer()
                 }
@@ -151,7 +184,7 @@ struct MenuBarView: View {
             if let error = model.errorText, !error.isEmpty {
                 Text(error)
                     .font(.system(size: 11))
-                    .foregroundStyle(.red)
+                    .foregroundColor(.red)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -163,14 +196,14 @@ struct MenuBarView: View {
                     Label("Настройки…", systemImage: "gearshape")
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.primary)
+                .foregroundColor(.primary)
                 .keyboardShortcut(",", modifiers: .command)
                 Spacer()
                 Button(action: onQuit) {
                     Label("Выйти", systemImage: "power")
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .foregroundColor(.secondary)
                 .keyboardShortcut("q", modifiers: .command)
             }
             .font(.system(size: 12))
@@ -179,7 +212,7 @@ struct MenuBarView: View {
         .frame(width: 280)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor))
+                .fill(Color.mac(.windowBackgroundColor))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -214,14 +247,14 @@ struct SettingsView: View {
                 .font(.system(size: 15, weight: .semibold))
             Text("Вставь ключ ATP1-… или ссылку https://…/sub/… — по ссылке ключ, серверы, трафик и срок обновляются автоматически.")
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundColor(.secondary)
 
             TextEditor(text: $keyDraft)
                 .font(.system(size: 11, design: .monospaced))
-                .scrollContentBackground(.hidden)
+                .modifier(HiddenScrollBackground())
                 .padding(6)
                 .frame(height: 96)
-                .background(Color(nsColor: .textBackgroundColor))
+                .background(Color.mac(.textBackgroundColor))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
@@ -230,7 +263,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Протокол")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundColor(.secondary)
                 Picker("Протокол", selection: $carrierDraft) {
                     Text("Авто").tag("")
                     Text("TLS / WebSocket").tag("tls")
@@ -243,7 +276,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Обновление подписки")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundColor(.secondary)
                 Picker("Обновление подписки", selection: $intervalDraft) {
                     Text("Каждые 3 часа").tag(3)
                     Text("Каждые 6 часов").tag(6)
@@ -254,7 +287,7 @@ struct SettingsView: View {
                 if let error = model.subError, !error.isEmpty {
                     Text(error)
                         .font(.system(size: 10))
-                        .foregroundStyle(.red)
+                        .foregroundColor(.red)
                         .lineLimit(3)
                 }
             }
@@ -262,7 +295,7 @@ struct SettingsView: View {
             HStack {
                 Text("При следующем подключении")
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundColor(.secondary)
                 Spacer()
                 Button("Закрыть") { onClose() }
                     .keyboardShortcut(.cancelAction)

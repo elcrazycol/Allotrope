@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Allotrope для macOS — скачать</title>
-<meta name="description" content="Скачать Allotrope для macOS: menu-bar клиент с переключателем, выбором сервера, живыми подписками, расходом трафика и автоматическим failover. Последняя версия с GitHub.">
+<meta name="description" content="Скачать Allotrope для macOS: универсальный DMG для Apple Silicon и Intel, macOS 11+, menu-bar клиент с подписками, расходом трафика и автоматическим failover.">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <link rel="stylesheet" href="wiki.css">
 </head>
@@ -31,15 +31,15 @@
         <h1>Allotrope<br>для <span class="grad">macOS</span></h1>
         <p class="lead">Живёт в строке меню. Один клик — и весь трафик идёт через ваш сервер. Живая подписка сама обновляет серверы, расход и срок действия; никаких лишних окон и фоновых процессов.</p>
         <div class="dl-row">
-          <a class="dl-btn green" href="https://github.com/elcrazycol/Allotrope/releases/latest/download/Allotrope-macOS.zip">
+          <a class="dl-btn green" href="https://github.com/elcrazycol/Allotrope/releases/latest/download/Allotrope-macOS.dmg">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 21h14"/></svg>
             Скачать для macOS
           </a>
           <a class="dl-btn secondary" href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Все релизы ↗</a>
         </div>
         <div class="dl-meta">
-          <span><b>macOS 14+</b></span><i></i>
-          <span><b>Apple Silicon</b></span><i></i>
+          <span><b>macOS 11+ (Big Sur)</b></span><i></i>
+          <span><b>Universal · Apple Silicon + Intel</b></span><i></i>
           <span><b data-release-version>последняя версия</b> · GitHub Releases</span>
         </div>
       </div>
@@ -93,12 +93,12 @@
       <h2 style="margin-top:44px">Установка</h2>
       <div class="steps">
         <div class="step">
-          <h3>Скачайте архив</h3>
-          <p>Кнопка выше ведёт на последний <code>Allotrope-macOS.zip</code> из GitHub Releases. Распакуйте и перетащите <code>Allotrope.app</code> в «Программы».</p>
+          <h3>Скачайте DMG</h3>
+          <p>Кнопка выше ведёт на последний <code>Allotrope-macOS.dmg</code> из GitHub Releases. Откройте образ, перетащите <code>Allotrope.app</code> в «Программы» (папка Applications на фоне) и извлеките DMG. Сборка универсальная — Apple Silicon и Intel, macOS 11 Big Sur и новее.</p>
         </div>
         <div class="step">
           <h3>Откройте приложение</h3>
-          <p>Сборка подписана ad-hoc. Если macOS ругается на скачанный архив: правый клик по <code>Allotrope.app</code> → «Открыть», либо выполните:</p>
+          <p>Сборка подписана ad-hoc. Если macOS ругается на скачанный DMG: правый клик по <code>Allotrope.app</code> → «Открыть», либо выполните:</p>
           <div class="code-wrap"><pre><code>xattr -dr com.apple.quarantine /Applications/Allotrope.app</code></pre></div>
         </div>
         <div class="step">

@@ -208,7 +208,7 @@ systemctl daemon-reload &amp;&amp; systemctl restart atp-tls atp-media</code></p
 
     <h2 id="macos">macOS</h2>
     <h3>«Failed to open TUN device (Operation not permitted)»</h3>
-    <p>macOS-клиент использует привилегированный helper, который устанавливается через пароль администратора при первом подключении. Запускайте именно <code>Allotrope.app</code> из собранного бандла (или архив из Releases), а не бинарник внутри напрямую.</p>
+    <p>macOS-клиент использует привилегированный helper, который устанавливается через пароль администратора при первом подключении. Запускайте именно <code>Allotrope.app</code> из собранного бандла (или DMG из Releases), а не бинарник внутри напрямую. Клиент универсальный и требует macOS 11 Big Sur или новее.</p>
     <h3>«default route goes through utun…» / конфликт с другим VPN</h3>
     <p>Mihomo/Clash/AmneziaVPN и другие TUN-VPN перехватывают маршрут и ломают bypass до сервера. Выключите их на время подключения Allotrope.</p>
     <h3>Нужно ли вручную менять DNS/IPv6?</h3>
@@ -216,7 +216,7 @@ systemctl daemon-reload &amp;&amp; systemctl restart atp-tls atp-media</code></p
     <h3>Подписка не обновляется / где кнопка</h3>
     <p>В поповере под строкой метаданных есть кнопка «Обновить подписку» (видна, если введена ссылка подписки). В настройках выбирается интервал 3/6/12 часов. Если ссылка отдаёт 404 после перевыпуска — вставьте новую ссылку из панели. macOS не сканирует QR: копируйте ссылку из панели.</p>
     <h3>macOS ругается на скачанный архив</h3>
-    <p>Сборка подписана ad-hoc. Правый клик по <code>Allotrope.app</code> → «Открыть» либо <code>xattr -dr com.apple.quarantine /Applications/Allotrope.app</code>.</p>
+    <p>Сборка подписана ad-hoc. Правый клик по <code>Allotrope.app</code> → «Открыть» либо <code>xattr -dr com.apple.quarantine /Applications/Allotrope.app</code>. DMG универсальный: Apple Silicon и Intel, macOS 11 Big Sur и новее.</p>
 
     <h2 id="security">Безопасность</h2>
     <ul>

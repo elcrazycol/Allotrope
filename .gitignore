@@ -7,6 +7,7 @@ Cargo.lock.bak
 
 # client build artifacts
 /clients/macos/build/
+/clients/macos/dist/
 /clients/android/.gradle/
 /clients/android/build/
 /clients/android/app/build/
