@@ -144,6 +144,11 @@ if [ -n "$DOMAIN" ] && [ -z "$EMAIL" ]; then
 fi
 
 # Public IP (for DNS check and media-only subscription host).
+# Minimal images may lack curl if the script was not fetched with it.
+if ! command -v curl >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
+fi
 if [ -z "$PUBLIC_IP" ]; then
   PUBLIC_IP="$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
   if ! printf '%s' "$PUBLIC_IP" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
@@ -221,6 +226,9 @@ install_binary() {
 
   if ! command -v cargo >/dev/null 2>&1 && [ ! -x /root/.cargo/bin/cargo ]; then
     info "Installing Rust toolchain (rustup, minimal profile)..."
+    # rustup-init must be executable; /tmp may be mounted noexec on hardened hosts.
+    export TMPDIR="${TMPDIR:-/var/tmp}"
+    mkdir -p "$TMPDIR"
     curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
   fi
   export PATH="/root/.cargo/bin:$PATH"
