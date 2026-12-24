@@ -26,6 +26,25 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".WidgetToggleActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@style/WidgetTrampolineTheme" />
+
+        <receiver
+            android:name=".AtpWidgetProvider"
+            android:exported="true"
+            android:label="Allotrope">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/atp_widget_info" />
+        </receiver>
+
         <service
             android:name=".AtpVpnService"
             android:exported="false"

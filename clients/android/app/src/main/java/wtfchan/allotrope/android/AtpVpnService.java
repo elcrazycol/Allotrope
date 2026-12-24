@@ -30,6 +30,7 @@ public class AtpVpnService extends VpnService {
     private boolean running = false;
     private Handler handler;
     private String lastNotificationText = "";
+    private String lastWidgetState = "";
 
     private final Runnable poller = new Runnable() {
         @Override
@@ -121,6 +122,7 @@ public class AtpVpnService extends VpnService {
             pendingFd = null;
             running = true;
             VpnState.set("connecting", -1, -1, "");
+            notifyWidgetState();
             handler.removeCallbacks(poller);
             handler.postDelayed(poller, 250);
         } catch (Exception e) {
@@ -152,6 +154,7 @@ public class AtpVpnService extends VpnService {
                 closeTun();
                 stopForegroundSafe();
                 VpnState.set("error", -1, -1, error);
+                notifyWidgetState();
                 stopSelf();
                 return;
             }
@@ -166,6 +169,7 @@ public class AtpVpnService extends VpnService {
             } else {
                 updateNotification("Подключение…");
             }
+            notifyWidgetState();
             if (running) {
                 handler.removeCallbacks(poller);
                 handler.postDelayed(poller, 250);
@@ -185,6 +189,7 @@ public class AtpVpnService extends VpnService {
         closeTun();
         stopForegroundSafe();
         VpnState.set("error", -1, -1, message);
+        notifyWidgetState();
         stopSelf();
     }
 
@@ -197,9 +202,18 @@ public class AtpVpnService extends VpnService {
         closeTun();
         if (markDisconnected) {
             VpnState.set("disconnected", -1, -1, "");
+            notifyWidgetState();
         }
         stopForegroundSafe();
         stopSelf();
+    }
+
+    private void notifyWidgetState() {
+        String state = VpnState.state;
+        if (!state.equals(lastWidgetState)) {
+            lastWidgetState = state;
+            AtpWidgetProvider.refreshWidgets(this);
+        }
     }
 
     private void closeTun() {
@@ -291,6 +305,7 @@ public class AtpVpnService extends VpnService {
             closeTun();
             if (VpnState.isActive()) {
                 VpnState.set("disconnected", -1, -1, "");
+                notifyWidgetState();
             }
         }
         super.onDestroy();
