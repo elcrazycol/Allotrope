@@ -43,9 +43,12 @@ const TICK_MS: u64 = 5;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const BENCH_STREAM_ID: u32 = 1;
 /// Send an encrypted PING after 15 s of outbound silence (keeps UDP NAT maps alive).
-const DEFAULT_KEEPALIVE_MS: u64 = 15_000;
+const DEFAULT_KEEPALIVE_MS: u64 = 5_000;
 /// Rotate traffic keys every hour (or on demand via KEY_UPDATE).
 const DEFAULT_REKEY_SECS: u64 = 3600;
+/// Never let a wedged carrier write block the node task forever: if a single
+/// frame cannot be written within this timeout, the carrier is declared lost.
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 /// Keep session state alive this long after the carrier is lost so a resumed
 /// transport can be attached without dropping streams.
 const CARRIER_LOST_GRACE_SECS: u64 = 60;
@@ -149,6 +152,9 @@ pub struct NodeConfig {
     pub event_tx: Option<mpsc::UnboundedSender<NodeEvent>>,
     /// Automatic KEY_UPDATE interval in seconds (`0` disables).
     pub rekey_secs: u64,
+    /// How long to wait without a carrier for a replacement transport before
+    /// giving up (`0` = wait indefinitely while the reconnect supervisor works).
+    pub carrier_lost_grace_secs: u64,
 }
 
 impl NodeConfig {
@@ -163,6 +169,7 @@ impl NodeConfig {
             keepalive_ms: 0,
             event_tx: None,
             rekey_secs: 0,
+            carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -179,6 +186,7 @@ impl NodeConfig {
             keepalive_ms: 0,
             event_tx: None,
             rekey_secs: 0,
+            carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -195,6 +203,7 @@ impl NodeConfig {
             keepalive_ms: 0,
             event_tx: None,
             rekey_secs: 0,
+            carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -211,6 +220,7 @@ impl NodeConfig {
             keepalive_ms: 0,
             event_tx: None,
             rekey_secs: 0,
+            carrier_lost_grace_secs: CARRIER_LOST_GRACE_SECS,
         }
         .with_keepalive_ms(DEFAULT_KEEPALIVE_MS)
         .with_rekey_secs(DEFAULT_REKEY_SECS)
@@ -237,6 +247,12 @@ impl NodeConfig {
     /// Override the automatic KEY_UPDATE interval in seconds (`0` disables).
     pub fn with_rekey_secs(mut self, rekey_secs: u64) -> Self {
         self.rekey_secs = rekey_secs;
+        self
+    }
+
+    /// Override the offline grace period for a lost carrier (`0` = wait forever).
+    pub fn with_carrier_lost_grace_secs(mut self, secs: u64) -> Self {
+        self.carrier_lost_grace_secs = secs;
         self
     }
 }
@@ -272,6 +288,8 @@ pub enum NodeCmd {
     Ping {
         reply: oneshot::Sender<f64>,
     },
+    /// Drop the current carrier so the reconnect supervisor creates a new one.
+    DropCarrier,
     /// Swap the underlying carrier and install a resumed Session (same
     /// Session id, fresh keys) while keeping all streams/state alive.
     ReplaceTransport {
@@ -328,6 +346,11 @@ impl NodeHandle {
             .send(NodeCmd::LocalEof { sid })
             .await
             .map_err(|_| ())
+    }
+
+    /// Force a carrier reconnect (network handover / external signal).
+    pub async fn drop_carrier(&self) -> std::result::Result<(), ()> {
+        self.cmd_tx.send(NodeCmd::DropCarrier).await.map_err(|_| ())
     }
 
     /// Measure encrypted tunnel RTT with an ATP PING/PONG exchange.
@@ -492,7 +515,7 @@ pub struct Node {
     next_sid: u32,
     l3_fec_pending: Vec<(u32, Vec<u8>)>,
     l3_fec_first_at: Option<Instant>,
-    last_tx_at: Instant,
+    last_keepalive_at: Instant,
     last_rx_at: Instant,
     carrier_lost_at: Option<Instant>,
     last_rekey_at: Instant,
@@ -525,7 +548,7 @@ impl Node {
             next_sid: 1,
             l3_fec_pending: Vec::new(),
             l3_fec_first_at: None,
-            last_tx_at: Instant::now(),
+            last_keepalive_at: Instant::now(),
             last_rx_at: Instant::now(),
             carrier_lost_at: None,
             last_rekey_at: Instant::now(),
@@ -586,7 +609,10 @@ impl Node {
             // resumed transport can be attached without dropping streams.
             if self.carrier.is_none() {
                 if let Some(lost_at) = self.carrier_lost_at {
-                    if lost_at.elapsed() >= Duration::from_secs(CARRIER_LOST_GRACE_SECS) {
+                    if self.config.carrier_lost_grace_secs > 0
+                        && lost_at.elapsed()
+                            >= Duration::from_secs(self.config.carrier_lost_grace_secs)
+                    {
                         break;
                     }
                 }
@@ -602,7 +628,7 @@ impl Node {
                 // lost carrier so the reconnect supervisor can resume.
                 if self.config.keepalive_ms > 0 {
                     let dead_after =
-                        Duration::from_millis(self.config.keepalive_ms.saturating_mul(4));
+                        Duration::from_millis(self.config.keepalive_ms.saturating_mul(3));
                     if self.last_rx_at.elapsed() >= dead_after {
                         if self.config.verbose {
                             eprintln!("node: carrier liveness timeout");
@@ -624,8 +650,10 @@ impl Node {
                     self.flush_l3_fec().await?;
                 }
                 if self.config.keepalive_ms > 0
-                    && self.last_tx_at.elapsed() >= Duration::from_millis(self.config.keepalive_ms)
+                    && self.last_keepalive_at.elapsed()
+                        >= Duration::from_millis(self.config.keepalive_ms)
                 {
+                    self.last_keepalive_at = now;
                     let cookie = self.keepalive_counter.to_be_bytes();
                     self.keepalive_counter = self.keepalive_counter.wrapping_add(1);
                     let frame = self.session.seal_ping(&cookie)?;
@@ -686,19 +714,26 @@ impl Node {
     }
 
     async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
-        let Some(carrier) = self.carrier.as_mut() else {
-            // Offline: drop datagrams/control frames; reliable streams
-            // retransmit after the carrier is replaced.
-            return Ok(());
+        let send_result = {
+            let Some(carrier) = self.carrier.as_mut() else {
+                // Offline: drop datagrams/control frames; reliable streams
+                // retransmit after the carrier is replaced.
+                return Ok(());
+            };
+            tokio::time::timeout(SEND_TIMEOUT, carrier.send(KIND_FRAME, frame)).await
         };
-        match carrier.send(KIND_FRAME, frame).await {
-            Ok(()) => {
-                self.last_tx_at = Instant::now();
-                Ok(())
-            }
-            Err(e) => {
+        match send_result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
                 if self.config.verbose {
                     eprintln!("node: carrier send failed: {e}");
+                }
+                self.on_carrier_lost();
+                Ok(())
+            }
+            Err(_) => {
+                if self.config.verbose {
+                    eprintln!("node: carrier send timed out");
                 }
                 self.on_carrier_lost();
                 Ok(())
@@ -771,6 +806,9 @@ impl Node {
                     }
                 }
             }
+            NodeCmd::DropCarrier => {
+                self.on_carrier_lost();
+            }
             NodeCmd::Ping { reply } => {
                 if self.carrier.is_none() {
                     drop(reply);
@@ -791,7 +829,7 @@ impl Node {
                 self.session = *session;
                 self.carrier_lost_at = None;
                 self.last_rx_at = Instant::now();
-                self.last_tx_at = Instant::now();
+                self.last_keepalive_at = Instant::now();
                 self.last_rekey_at = Instant::now();
                 if let Some(tx) = &self.config.event_tx {
                     let _ = tx.send(NodeEvent::CarrierRestored);
@@ -1557,6 +1595,50 @@ mod tests {
         client_task.abort();
         server_task.abort();
         echo_task.abort();
+    }
+
+    struct StallCarrier;
+
+    #[async_trait]
+    impl Carrier for StallCarrier {
+        async fn send(&mut self, _kind: u8, _payload: &[u8]) -> std::io::Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+            std::future::pending::<()>().await;
+            Ok(None)
+        }
+
+        fn try_recv(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_carrier_send_times_out_and_reports_carrier_lost() {
+        let (client_est, _server_est) = make_established();
+        let (l3_tx, _l3_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (node, task) = Node::spawn(
+            Box::new(StallCarrier),
+            Session::from_established(&client_est),
+            NodeRole::Client,
+            NodeConfig::client_l3(false, l3_tx)
+                .with_l3_fec(None)
+                .with_keepalive_ms(0)
+                .with_event_tx(ev_tx),
+        );
+        node.send_ip(fake_ipv4([10, 7, 0, 2], [1, 1, 1, 1], b"probe"))
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(5), ev_rx.recv())
+            .await
+            .expect("carrier lost event timeout")
+            .expect("event channel closed");
+        assert_eq!(event, NodeEvent::CarrierLost);
+        task.abort();
     }
 
     #[tokio::test]

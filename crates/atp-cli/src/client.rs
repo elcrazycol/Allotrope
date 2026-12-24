@@ -370,7 +370,7 @@ async fn reconnect_supervisor(
                         eprintln!("reconnect attempt failed: {e:#}; retrying in {delay:?}");
                     }
                     tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(5));
+                    delay = (delay * 2).min(Duration::from_secs(2));
                 }
             }
         }
@@ -1118,13 +1118,18 @@ pub async fn run_l3(
 
     let (tun_tx, tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let has_reconnect = ticket.as_ref().is_some_and(|t| !t.is_empty());
+    // With a reconnect supervisor, keep the session (streams/L3) alive
+    // indefinitely while it retries; without one, use the short default grace.
+    let carrier_lost_grace = if has_reconnect { 0 } else { 60 };
     let (node, mut node_task) = Node::spawn(
         conn.carrier,
         conn.session,
         NodeRole::Client,
         NodeConfig::client_l3(opts.verbose, tun_tx)
             .with_l3_fec(opts.l3_fec)
-            .with_event_tx(event_tx),
+            .with_event_tx(event_tx)
+            .with_carrier_lost_grace_secs(carrier_lost_grace),
     );
     if let Some(ticket) = ticket.filter(|t| !t.is_empty()) {
         spawn_reconnect(
@@ -1186,6 +1191,17 @@ pub async fn run_l3(
         }
     });
 
+    let reconnect_node = node.clone();
+    let reconnect_status = status.clone();
+    let reconnect_watch_task = tokio::spawn(async move {
+        loop {
+            reconnect_status.wait_reconnect_request().await;
+            if reconnect_node.drop_carrier().await.is_err() {
+                break;
+            }
+        }
+    });
+
     println!("L3 tunnel active: press Ctrl-C to stop");
     let mut buf = vec![0u8; 65536];
     let mut cancel = cancel;
@@ -1234,6 +1250,7 @@ pub async fn run_l3(
     };
     writer_task.abort();
     ping_task.abort();
+    reconnect_watch_task.abort();
     if opts.configure {
         for cidr in &added_routes {
             if let Err(e) = crate::tun::remove_route(&ifname, cidr) {

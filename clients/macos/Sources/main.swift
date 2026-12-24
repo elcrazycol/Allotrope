@@ -1,11 +1,20 @@
 import AppKit
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+/// Borderless panel that can become key (needed for SwiftUI controls inside).
+final class DropdownPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = AppModel()
     var statusItem: NSStatusItem!
-    var popover: NSPopover!
+    var panel: DropdownPanel?
+    var hostingView: NSHostingView<MenuBarView>?
     var settingsWindow: NSWindow?
+    private var resizeTimer: Timer?
+    private var hiddenByResignAt = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -19,21 +28,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = true
         let menu = MenuBarView(
             model: model,
             onSettings: { [weak self] in
-                self?.popover.performClose(nil)
+                self?.hidePanel()
                 self?.showSettings()
             },
             onQuit: { [weak self] in
-                self?.popover.performClose(nil)
+                self?.hidePanel()
                 self?.model.disconnectAndQuit()
             }
         )
-        popover.contentViewController = NSHostingController(rootView: menu)
+        let host = NSHostingView(rootView: menu)
+        hostingView = host
+
+        let p = DropdownPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 280, height: 180),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .popUpMenu
+        p.collectionBehavior = [.transient, .ignoresCycle]
+        p.isMovable = false
+        p.isReleasedWhenClosed = false
+        p.hidesOnDeactivate = false
+        p.delegate = self
+        p.contentView = host
+        panel = p
         updateIcon()
 
         if !model.hasKey {
@@ -44,21 +69,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Visual preview hook for development/screenshots.
         if ProcessInfo.processInfo.environment["ATP_PREVIEW_POPOVER"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self, let button = self.statusItem.button else { return }
-                self.popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+                self?.showPanel()
             }
         }
     }
 
     @objc func togglePopover(_ sender: Any?) {
-        guard let button = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(sender)
+        guard let panel else { return }
+        if panel.isVisible {
+            hidePanel()
             return
         }
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if Date().timeIntervalSince(hiddenByResignAt) < 0.2 {
+            return
+        }
+        showPanel()
+    }
+
+    func showPanel() {
+        guard let panel, let button = statusItem.button else { return }
+        updateIcon()
+        layoutPanel()
         NSApp.activate(ignoringOtherApps: true)
-        popover.contentViewController?.view.window?.makeKey()
+        panel.makeKeyAndOrderFront(nil)
+        resizeTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self, let panel = self.panel, panel.isVisible else { return }
+            self.layoutPanel()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        resizeTimer = timer
+        if ProcessInfo.processInfo.environment["ATP_DEBUG_POPOVER"] == "1", let buttonWindow = button.window {
+            let btnScreen = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            FileHandle.standardError.write(
+                "POPDEBUG btn=\(btnScreen) panel=\(panel.frame)\n".data(using: .utf8)!
+            )
+        }
+    }
+
+    func hidePanel() {
+        resizeTimer?.invalidate()
+        resizeTimer = nil
+        panel?.orderOut(nil)
+    }
+
+    /// Keep the panel exactly under the status item (anchored to the menu bar).
+    private func layoutPanel() {
+        guard let panel, let host = hostingView, let button = statusItem.button else { return }
+        host.layoutSubtreeIfNeeded()
+        var size = host.fittingSize
+        if size.width < 100 { size.width = 280 }
+        if size.height < 40 { size.height = 120 }
+        if abs(panel.frame.width - size.width) > 0.5 || abs(panel.frame.height - size.height) > 0.5 {
+            panel.setContentSize(size)
+        }
+        let buttonWindow = button.window
+        let screen = buttonWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let buttonRect = buttonWindow?.convertToScreen(button.convert(button.bounds, to: nil)) ?? .zero
+        var x = buttonRect.midX - size.width / 2
+        let minX = visible.minX + 8
+        let maxX = visible.maxX - size.width - 8
+        if x < minX { x = minX }
+        if x > maxX { x = maxX }
+        // visibleFrame.maxY is the bottom of the menu bar; sit right below it.
+        let topY = min(buttonRect.minY - 4, visible.maxY - 4)
+        let y = topY - size.height
+        panel.setFrame(
+            NSRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height),
+            display: true
+        )
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let panel, (notification.object as? NSWindow) === panel, panel.isVisible else { return }
+        hiddenByResignAt = Date()
+        hidePanel()
     }
 
     func updateIcon() {
@@ -72,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showSettings() {
+        hidePanel()
         if settingsWindow == nil {
             let view = SettingsView(model: model, onClose: { [weak self] in
                 self?.settingsWindow?.close()

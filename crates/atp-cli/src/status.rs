@@ -56,6 +56,7 @@ struct Inner {
 pub struct ClientStatus {
     inner: Mutex<Inner>,
     ping_notify: tokio::sync::Notify,
+    reconnect_notify: tokio::sync::Notify,
 }
 
 impl Default for ClientStatus {
@@ -78,6 +79,7 @@ impl ClientStatus {
                 message: String::new(),
             }),
             ping_notify: tokio::sync::Notify::new(),
+            reconnect_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -153,6 +155,17 @@ impl ClientStatus {
     /// Resolves when a front-end requests an on-demand ping.
     pub async fn wait_ping_request(&self) {
         self.ping_notify.notified().await;
+    }
+
+    /// Ask the L3 runner to drop the current carrier and reconnect immediately
+    /// (e.g. Android reported an underlying network handover).
+    pub fn request_reconnect(&self) {
+        self.reconnect_notify.notify_one();
+    }
+
+    /// Resolves when a front-end requests an immediate carrier reconnect.
+    pub async fn wait_reconnect_request(&self) {
+        self.reconnect_notify.notified().await;
     }
 
     /// Note that a resumed carrier was attached after a transient outage.

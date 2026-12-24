@@ -30,6 +30,9 @@ final class AtpNative {
     /** Returns JSON {pending, results:[{name,host,done,rtt_ms,error}]}. */
     static native String pingsJson();
 
+    /** Asks the active session to drop its carrier and reconnect right now. */
+    static native void requestReconnect();
+
     /** Cancels the active session (tun fd is closed by the service). */
     static native void stopSession();
 }

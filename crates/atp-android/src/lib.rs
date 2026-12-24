@@ -463,6 +463,19 @@ pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_pingsJson(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_requestReconnect(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        let slot = current_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = slot.as_ref() {
+            current.status.request_reconnect();
+        }
+    });
+}
+
+#[no_mangle]
 pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_stopSession(
     _env: JNIEnv,
     _class: JClass,

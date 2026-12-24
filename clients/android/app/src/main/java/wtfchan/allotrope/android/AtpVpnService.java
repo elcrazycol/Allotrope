@@ -8,9 +8,14 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
@@ -32,6 +37,18 @@ public class AtpVpnService extends VpnService {
     private Handler handler;
     private String lastNotificationText = "";
     private String lastWidgetState = "";
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private boolean networkCallbackRegistered = false;
+    private volatile long networkArmedAt = 0;
+    private final Runnable networkReconnectRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if ("connected".equals(VpnState.state)) {
+                AtpNative.requestReconnect();
+            }
+        }
+    };
 
     private final Runnable poller = new Runnable() {
         @Override
@@ -47,6 +64,49 @@ public class AtpVpnService extends VpnService {
     public void onCreate() {
         super.onCreate();
         handler = new Handler(Looper.getMainLooper());
+        registerNetworkMonitor();
+    }
+
+    private void registerNetworkMonitor() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) {
+                return;
+            }
+            networkArmedAt = SystemClock.elapsedRealtime() + 2000;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    considerNetworkChange(network);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    considerNetworkChange(network);
+                }
+            };
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            connectivityManager.registerNetworkCallback(request, networkCallback);
+            networkCallbackRegistered = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void considerNetworkChange(Network network) {
+        if (handler == null) {
+            return;
+        }
+        if (SystemClock.elapsedRealtime() < networkArmedAt) {
+            return;
+        }
+        if (!"connected".equals(VpnState.state)) {
+            return;
+        }
+        handler.removeCallbacks(networkReconnectRunnable);
+        handler.postDelayed(networkReconnectRunnable, 350);
     }
 
     @Override
@@ -78,6 +138,7 @@ public class AtpVpnService extends VpnService {
         if (running) {
             return;
         }
+        networkArmedAt = SystemClock.elapsedRealtime() + 2500;
         // Enter foreground immediately: the service may have been started via
         // PendingIntent.getForegroundService() from the home-screen widget.
         ensureChannel();
@@ -310,6 +371,16 @@ public class AtpVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        if (handler != null) {
+            handler.removeCallbacks(networkReconnectRunnable);
+        }
+        if (networkCallbackRegistered && connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallbackRegistered = false;
+        }
         if (running || tunFd != null) {
             running = false;
             if (handler != null) {
