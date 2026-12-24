@@ -81,10 +81,11 @@ command -v apt-get >/dev/null || die "Only apt-based distributions (Debian 12/13
 command -v systemctl >/dev/null || die "systemd is required (KVM VPS)."
 
 # Load defaults from a previous run (idempotent re-install).
-CFG_DOMAIN=""; CFG_EMAIL=""; CFG_NAME=""
+CFG_DOMAIN=""; CFG_EMAIL=""; CFG_NAME=""; HAD_CONFIG=0
 if [ -f "$ETC/install.env" ]; then
   # shellcheck disable=SC1090
   . "$ETC/install.env" || true
+  HAD_CONFIG=1
 fi
 [ -n "$DOMAIN" ] || DOMAIN="${CFG_DOMAIN:-}"
 [ -n "$EMAIL" ] || EMAIL="${CFG_EMAIL:-}"
@@ -122,7 +123,12 @@ if [ "$YES" != "1" ]; then
   fi
 else
   if [ -z "$DOMAIN" ] && [ "$NO_TLS" != "1" ]; then
-    die "--yes requires --domain <name> (or --no-tls for Media-only)"
+    if [ "$HAD_CONFIG" = "1" ]; then
+      # Previous install was Media-only (no domain saved).
+      NO_TLS=1
+    else
+      die "--yes requires --domain <name> (or --no-tls for Media-only)"
+    fi
   fi
 fi
 
@@ -187,6 +193,16 @@ if [ ! -e /dev/net/tun ]; then
 fi
 [ -e /dev/net/tun ] || die "/dev/net/tun is missing. Use a KVM VPS (OpenVZ/LXC usually have no TUN)."
 
+install_atomic() {
+  local src="$1" dest="$2" tmp
+  mkdir -p "$(dirname "$dest")"
+  tmp="${dest}.new.$$"
+  install -m 0755 "$src" "$tmp"
+  # Atomic rename: safe even while the currently running `atp update` binary
+  # is being replaced.
+  mv -f "$tmp" "$dest"
+}
+
 export DEBIAN_FRONTEND=noninteractive
 info "Installing base packages (apt)..."
 apt-get update -qq
@@ -210,7 +226,7 @@ install_binary() {
     info "Downloading prebuilt binary ($asset)..."
     if curl -fsSL --retry 2 --connect-timeout 15 "$RELEASE_BASE/$asset" -o "$tmp" \
        && chmod +x "$tmp" && "$tmp" --version >/dev/null 2>&1; then
-      install -m 0755 "$tmp" "$BIN"
+      install_atomic "$tmp" "$BIN"
       rm -f "$tmp"
       ok "Installed $("$BIN" --version) to $BIN"
       return 0
@@ -258,7 +274,7 @@ install_binary() {
   fi
   info "Building atp (release, this is the slow part)..."
   (cd /opt/allotrope/src && CARGO_BUILD_JOBS=1 cargo build --release --locked -p atp-cli --bin atp)
-  install -m 0755 /opt/allotrope/src/target/release/atp "$BIN"
+  install_atomic /opt/allotrope/src/target/release/atp "$BIN"
   ok "Installed $("$BIN" --version) to $BIN"
 }
 install_binary

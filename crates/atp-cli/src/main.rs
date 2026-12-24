@@ -56,6 +56,8 @@ enum Command {
     ProfileKey(ProfileKeyArgs),
     /// Merge several `ATP1-...` keys (or files with keys) into one multi-server subscription.
     ProfileMerge(ProfileMergeArgs),
+    /// Update the installed Linux server to the latest release and restart services.
+    Update,
     /// Run the privileged desktop helper daemon (macOS menu-bar app backend).
     Helper(HelperArgs),
 }
@@ -523,6 +525,55 @@ async fn main() -> Result<()> {
             println!("{key}");
             Ok(())
         }
+        Command::Update => run_update(),
         Command::Helper(args) => helper::run_helper(&args.socket).await,
     }
+}
+
+/// Update an installed Allotrope Linux server: fetch the latest installer
+/// (which downloads the latest release binary, refreshes units/NAT and
+/// restarts services while keeping the identity + Let's Encrypt certificate).
+fn run_update() -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        bail!(
+            "`atp update` is for the Linux server.\nDesktop/mobile clients are updated from GitHub Releases: https://github.com/elcrazycol/Allotrope/releases/latest"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::geteuid() } != 0 {
+            bail!("`atp update` must be run as root: sudo atp update");
+        }
+    }
+    let path = format!("/tmp/atp-update-install-{}.sh", std::process::id());
+    println!("==> Downloading latest Allotrope installer...");
+    let status = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "15",
+            "-o",
+            &path,
+            "https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh",
+        ])
+        .status()
+        .context("failed to run curl (is curl installed?)")?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&path);
+        bail!("failed to download installer from GitHub");
+    }
+    let has_config = std::path::Path::new("/etc/allotrope/install.env").exists();
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(&path);
+    if has_config {
+        cmd.arg("--yes");
+    }
+    let status = cmd.status().context("failed to run installer")?;
+    let _ = std::fs::remove_file(&path);
+    if !status.success() {
+        bail!("atp update failed (see output above)");
+    }
+    Ok(())
 }

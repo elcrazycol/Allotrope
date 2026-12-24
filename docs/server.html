@@ -163,7 +163,10 @@ atp profile-merge --name "Мои серверы" --output my-subscription.txt \
 atp ping --server status.example.com:443 --pubkey &lt;PUB&gt; --carrier media --count 5</code></pre></div>
 
     <h2 id="ops">7. Обновление и логи</h2>
-    <p>Чтобы обновить сервер до свежей версии, просто <b>запустите ту же команду установки ещё раз</b> — идентичность и сертификат сохранятся, а бинарник и systemd-юниты обновятся:</p>
+    <p>Обновить бинарник, systemd-юниты и перезапустить все службы одной командой:</p>
+    <div class="code-wrap"><pre><code>sudo atp update</code></pre></div>
+    <p>Команда сама скачивает свежий релиз, атомарно заменяет <code>/usr/local/bin/atp</code> и перезапускает <code>atp-nat</code>, <code>atp-media</code>, <code>atp-tls</code>. Идентичность сервера, сертификат и ключ подписки сохраняются.</p>
+    <p>То же самое можно сделать повторным запуском установщика:</p>
     <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash</code></pre></div>
     <p>Логи служб:</p>
     <div class="code-wrap"><pre><code>journalctl -u atp-tls -u atp-media -u atp-nat -f</code></pre></div>
