@@ -20,6 +20,7 @@ const PANEL_HTML: &str = include_str!("panel.html");
 /// Rustls 0.23 has both ring and aws-lc-rs enabled via dependencies, so a
 /// process-level CryptoProvider must be selected explicitly before any TLS
 /// server/client config is built. We use ring everywhere (same as carriers).
+#[allow(deprecated)]
 pub fn ensure_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
