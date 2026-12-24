@@ -1,10 +1,16 @@
 # Allotrope (ATP/1)
 
+<img src="assets/logo/allotrope-logo-256.png" width="132" alt="Allotrope logo">
+
 **Allotrope Transport Protocol** — цензуроустойчивый полиморфный туннель для жёсткого DPI: игры с низким пингом, обход блокировок, полный VPN, стриминг и выживание при шатдаунах.
 
 > Инженерное имя зафиксировано: **Allotrope** (вещество, существующее в нескольких структурных формах). Протокол: **ATP/1**, CLI: `atp`. Историческое рабочее имя — UTBP.
 >
 > **Топология v1:** self-hosted, direct (один узел = ингресс + exit, одна VPS/сервер), без multi-hop. Пул серверов и auto-select — этап M4.
+
+## Логотип
+
+Ассеты лежат в [`assets/logo/`](assets/logo/): исходник `allotrope-logo.png` (прозрачный фон), `allotrope-logo.svg`, экспорты 16–1024 px и `allotrope-app-icon-1024.png`. Из них собраны иконка/меню-бар macOS (`clients/macos/Resources/`) и адаптивные + legacy иконки Android (`clients/android/app/src/main/res/mipmap-*`).
 
 ## Идея
 
