@@ -1805,6 +1805,9 @@ async fn run_l3_internal(
         return Err(e);
     };
     let mut active = candidates[chosen_index].clone();
+    // Keep the selected server visible in UI status (including preconnected/
+    // Android Auto mode, where the initial connect loop is skipped).
+    status.set_server(&active.server_name);
     if let Some(ip) = conn.assigned_ip() {
         active.local_ip = ip;
     }

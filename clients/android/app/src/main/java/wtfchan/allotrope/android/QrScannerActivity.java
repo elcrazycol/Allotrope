@@ -76,6 +76,7 @@ public class QrScannerActivity extends Activity {
     private Size previewSize;
     private String cameraId;
     private int sensorOrientation = 90;
+    private boolean frontCamera = false;
     private boolean torchOn = false;
     private boolean decoded = false;
     private boolean opening = false;
@@ -217,16 +218,19 @@ public class QrScannerActivity extends Activity {
             }
             CameraCharacteristics chosen = null;
             String chosenId = null;
+            boolean chosenFront = false;
             for (String id : cameraManager.getCameraIdList()) {
                 CameraCharacteristics c = cameraManager.getCameraCharacteristics(id);
                 Integer facing = c.get(CameraCharacteristics.LENS_FACING);
                 if (chosen == null) {
                     chosen = c;
                     chosenId = id;
+                    chosenFront = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
                 }
                 if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
                     chosen = c;
                     chosenId = id;
+                    chosenFront = false;
                     break;
                 }
             }
@@ -235,6 +239,7 @@ public class QrScannerActivity extends Activity {
                 return;
             }
             cameraId = chosenId;
+            frontCamera = chosenFront;
             Integer orientation = chosen.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = orientation == null ? 90 : orientation;
 
@@ -370,18 +375,39 @@ public class QrScannerActivity extends Activity {
         }
     }
 
+    private int displayRotationDegrees() {
+        switch (getWindowManager().getDefaultDisplay().getRotation()) {
+            case Surface.ROTATION_90:
+                return 90;
+            case Surface.ROTATION_180:
+                return 180;
+            case Surface.ROTATION_270:
+                return 270;
+            default:
+                return 0;
+        }
+    }
+
+    /** Upright orientation for YUV frames (back camera: sensor - display). */
+    private int frameRotationDegrees() {
+        int display = displayRotationDegrees();
+        return frontCamera
+                ? (sensorOrientation + display) % 360
+                : (sensorOrientation - display + 360) % 360;
+    }
+
     private void configureTransform(int viewWidth, int viewHeight) {
         if (textureView == null || previewSize == null || viewWidth == 0 || viewHeight == 0) {
             return;
         }
+        // Standard Camera2 TextureView transform: SurfaceTexture already carries
+        // the camera sensor transform, so only compensate for display rotation.
         int rotation = getWindowManager().getDefaultDisplay().getRotation();
-        int degrees = rotation * 90;
-        int relative = (sensorOrientation - degrees + 360) % 360;
         Matrix matrix = new Matrix();
         android.graphics.RectF viewRect = new android.graphics.RectF(0, 0, viewWidth, viewHeight);
         float centerX = viewRect.centerX();
         float centerY = viewRect.centerY();
-        if (relative == 90 || relative == 270) {
+        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
             android.graphics.RectF bufferRect = new android.graphics.RectF(
                     0, 0, previewSize.getHeight(), previewSize.getWidth());
             bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY());
@@ -390,11 +416,41 @@ public class QrScannerActivity extends Activity {
                     (float) viewHeight / previewSize.getHeight(),
                     (float) viewWidth / previewSize.getWidth());
             matrix.postScale(scale, scale, centerX, centerY);
-            matrix.postRotate(relative, centerX, centerY);
-        } else if (relative == 180) {
+            matrix.postRotate(90 * (rotation - 2), centerX, centerY);
+        } else if (rotation == Surface.ROTATION_180) {
             matrix.postRotate(180, centerX, centerY);
         }
         textureView.setTransform(matrix);
+    }
+
+    private byte[] rotateLuma(byte[] data, int width, int height, int degrees) {
+        degrees = ((degrees % 360) + 360) % 360;
+        if (degrees == 0) {
+            return data;
+        }
+        byte[] out = new byte[width * height];
+        if (degrees == 90) {
+            // 90° clockwise: (x, y) -> (height - 1 - y, x)
+            for (int y = 0; y < height; y++) {
+                int srcRow = y * width;
+                for (int x = 0; x < width; x++) {
+                    out[x * height + (height - 1 - y)] = data[srcRow + x];
+                }
+            }
+        } else if (degrees == 180) {
+            for (int i = 0; i < data.length; i++) {
+                out[data.length - 1 - i] = data[i];
+            }
+        } else {
+            // 270° clockwise: (x, y) -> (y, width - 1 - x)
+            for (int y = 0; y < height; y++) {
+                int srcRow = y * width;
+                for (int x = 0; x < width; x++) {
+                    out[(width - 1 - x) * height + y] = data[srcRow + x];
+                }
+            }
+        }
+        return out;
     }
 
     private void onImageAvailable(ImageReader reader) {
@@ -457,24 +513,44 @@ public class QrScannerActivity extends Activity {
         }
     }
 
-    private void decodeFrame(byte[] data, int width, int height) {
+    private Result decodeLuma(byte[] data, int width, int height) {
         try {
-            if (decoded) {
-                return;
-            }
             PlanarYUVLuminanceSource source = new PlanarYUVLuminanceSource(
                     data, width, height, 0, 0, width, height, false);
             BinaryBitmap bitmap = new BinaryBitmap(new HybridBinarizer(source));
             Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
             hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
             hints.put(DecodeHintType.POSSIBLE_FORMATS, EnumSet.of(BarcodeFormat.QR_CODE));
-            Result result = new MultiFormatReader().decode(bitmap, hints);
+            return new MultiFormatReader().decode(bitmap, hints);
+        } catch (NotFoundException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private void decodeFrame(byte[] data, int width, int height) {
+        try {
+            if (decoded) {
+                return;
+            }
+            int rotation = frameRotationDegrees();
+            Result result = null;
+            if (rotation == 0) {
+                result = decodeLuma(data, width, height);
+            } else {
+                byte[] upright = rotateLuma(data, width, height, rotation);
+                int newWidth = height;
+                int newHeight = width;
+                result = decodeLuma(upright, newWidth, newHeight);
+                if (result == null) {
+                    // ZXing can often detect rotated patterns; keep raw as fallback.
+                    result = decodeLuma(data, width, height);
+                }
+            }
             if (result != null && result.getText() != null
                     && !result.getText().trim().isEmpty()) {
-                mainHandler.post(() -> onDecoded(result.getText().trim()));
+                final String text = result.getText().trim();
+                mainHandler.post(() -> onDecoded(text));
             }
-        } catch (NotFoundException ignored) {
-        } catch (RuntimeException ignored) {
         } finally {
             decodeBusy.set(false);
         }

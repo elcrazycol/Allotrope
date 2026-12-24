@@ -35,7 +35,7 @@ open build/Allotrope.app
 - `dist/Allotrope-macOS.zip` — резервный архив на случай проблем с DMG.
 
 DMG-скрипт: `./make-dmg.sh build/Allotrope.app Resources/dmg-background.jpeg dist/Allotrope-macOS.dmg`.
-Те же шаги автоматически выполняются в GitHub Actions на каждый тег `v*` и загружаются в релиз.
+Те же шаги автоматически выполняются в GitHub Actions на каждый тег `v*` на self-hosted Mac-раннере (метка `allotrope-dmg`) и загружаются в релиз вместе с Android APK и Linux-бинарником.
 
 Ключ подписки: `certs/subscription.txt` (в корне репозитория, генерируется
 `atp profile-key`). Приложение ad-hoc подписано; для распространения нужен

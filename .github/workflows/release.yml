@@ -43,25 +43,17 @@ jobs:
           path: atp-linux-x86_64
 
   macos-universal:
-    runs-on: macos-15
+    # Built on the self-hosted Apple Silicon Mac runner (label: allotrope-dmg):
+    # cross-compiles arm64 + x86_64 Rust/Swift and creates the styled DMG.
+    runs-on: [self-hosted, allotrope-dmg]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
       - name: Build universal app and DMG
-        run: bash clients/macos/build.sh
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          bash clients/macos/build.sh
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -72,9 +64,28 @@ jobs:
             clients/macos/dist/Allotrope-macOS.zip
             clients/macos/dist/Allotrope-macOS.dmg.sha256
 
+  android:
+    # Built on the same self-hosted Mac runner (has Android SDK/NDK + Rust target).
+    runs-on: [self-hosted, allotrope-dmg]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Android APK
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          bash clients/android/build.sh
+          cp clients/android/app/build/outputs/apk/debug/app-debug.apk allotrope-android.apk
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: allotrope-android
+          path: allotrope-android.apk
+
   publish:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux-x86_64, macos-universal]
+    needs: [linux-x86_64, macos-universal, android]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -92,6 +103,12 @@ jobs:
           name: Allotrope-macOS
           path: dist/macos
 
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: allotrope-android
+          path: dist/android
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -101,4 +118,5 @@ jobs:
             dist/macos/Allotrope-macOS.dmg
             dist/macos/Allotrope-macOS.zip
             dist/macos/Allotrope-macOS.dmg.sha256
+            dist/android/allotrope-android.apk
             scripts/install.sh
