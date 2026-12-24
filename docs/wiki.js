@@ -32,6 +32,35 @@ document.addEventListener('DOMContentLoaded', () => {
     if (active) a.classList.add('active');
   });
 
+
+  // Mobile navigation: inject a compact menu toggle and dropdown.
+  const headerInner = document.querySelector('.site-header .inner');
+  const nav = headerInner ? headerInner.querySelector('.nav') : null;
+  if (headerInner && nav) {
+    const toggle = document.createElement('button');
+    toggle.className = 'nav-toggle';
+    toggle.type = 'button';
+    toggle.setAttribute('aria-label', 'Меню');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.innerHTML = '<span></span><span></span><span></span>';
+    headerInner.appendChild(toggle);
+    const setOpen = (open) => {
+      headerInner.classList.toggle('nav-open', open);
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setOpen(!headerInner.classList.contains('nav-open'));
+    });
+    nav.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setOpen(false)));
+    document.addEventListener('click', (e) => {
+      if (!headerInner.contains(e.target)) setOpen(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    });
+  }
+
   const badges = document.querySelectorAll('[data-release-version]');
   if (badges.length) {
     fetch('https://api.github.com/repos/elcrazycol/Allotrope/releases/latest', {
