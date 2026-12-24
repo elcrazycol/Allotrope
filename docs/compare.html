@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Allotrope vs Xray (VLESS + REALITY) — честное сравнение</title>
+<meta name="description" content="Честное сравнение Allotrope (ATP/1) и Xray с VLESS + REALITY, XTLS Vision и другими транспортами: маскировка, шифрование, клиенты, failover, маршрутизация и когда что выбрать.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Установка сервера</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="compare-hero">
+    <div class="wrap">
+      <div class="eyebrow">сравнение · ATP/1 vs Xray</div>
+      <h1>Allotrope <span class="vs-word">vs</span> <span class="grad-warm">Xray</span></h1>
+      <p class="lead">VLESS + REALITY, XTLS Vision, транспорты и вот это всё — без религии и маркетинга. Честно о том, где сильнее Allotrope, а где Xray.</p>
+
+      <div class="vs-hero-grid">
+        <div class="vs-card allotrope">
+          <div class="vs-card-head">
+            <img src="img/logo.png" alt="Allotrope">
+            <div>
+              <span class="vs-kicker">ATP/1</span>
+              <h2>Allotrope</h2>
+            </div>
+          </div>
+          <p>Готовый личный VPN: свой VPS, одна команда установки, нативные клиенты и ключ подписки, в котором уже есть авто-выбор и failover.</p>
+          <ul class="vs-points">
+            <li>Одна команда на сервер + нативные Android и macOS</li>
+            <li>TLS/WS с decoy-сайтом и второй носитель — DTLS-SRTP Media на UDP/443</li>
+            <li>Мульти-серверы в одном ключе, «Авто», ping-all и автоматический failover</li>
+            <li>Постквантовый handshake X25519 + ML-KEM-768 и внутренний ATP-AEAD</li>
+          </ul>
+        </div>
+
+        <div class="vs-versus">vs</div>
+
+        <div class="vs-card xray">
+          <div class="vs-card-head">
+            <div class="xray-mark">X</div>
+            <div>
+              <span class="vs-kicker">VLESS · REALITY</span>
+              <h2>Xray</h2>
+            </div>
+          </div>
+          <p>Универсальное прокси-ядро и огромная экосистема. REALITY мимикрирует под чужой реальный HTTPS-сайт, а транспорты и маршрутизация настраиваются под что угодно.</p>
+          <ul class="vs-points">
+            <li>REALITY: не нужен свой домен и сертификат, устойчивость к SNI-фильтрации</li>
+            <li>XTLS Vision и множество транспортов: WS, gRPC, HTTPUpgrade, XHTTP и др.</li>
+            <li>Клиенты и панели почти под все ОС, роутеры и сценарии</li>
+            <li>Гибкая маршрутизация, мультиюзер, годы продакшена и большое сообщество</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="compare-score">
+        <div><span class="score-tag">Простота и UX</span><b>Allotrope</b></div>
+        <div><span class="score-tag">Маскировка / REALITY</span><b>Xray</b></div>
+        <div><span class="score-tag">Failover и ключи</span><b>Allotrope</b></div>
+        <div><span class="score-tag">Платформы и экосистема</span><b>Xray</b></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="compare-section">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">короткий вердикт</div>
+          <h2>Кто под какую задачу</h2>
+        </div>
+        <p class="sub">Это не спор «кто лучше вообще». У Allotrope и Xray разные сильные стороны, и на практике выбор зависит от твоей сети, устройств и того, насколько тебе нужна ручная настройка.</p>
+      </div>
+
+      <div class="verdict-grid">
+        <div class="verdict-card allotrope">
+          <span class="verdict-label">Allotrope — если…</span>
+          <ul>
+            <li>Нужен <b>личный VPN</b> для себя/семьи, а не прокси-комбайн с панелью и биллингом.</li>
+            <li>Хочется поставить сервер <b>одной командой</b> и забыть про JSON-конфиги.</li>
+            <li>Нужны <b>нативные Android и macOS</b> с виджетом, меню-баром и нормальным UX.</li>
+            <li>Нужны <b>несколько серверов в одном ключе</b> и автоматический failover без ручного выбора.</li>
+            <li>Нравится идея <b>двух носителей</b>: TLS/WS под HTTPS и UDP/443 под WebRTC-медиа.</li>
+            <li>Важна постквантовая стойкость handshake <b>X25519 + ML-KEM-768</b>.</li>
+          </ul>
+        </div>
+        <div class="verdict-card xray">
+          <span class="verdict-label">Xray (VLESS + REALITY) — если…</span>
+          <ul>
+            <li>Нужна максимальная <b>маскировка под реальный чужой сайт</b> без своего домена и сертификата.</li>
+            <li>Провайдер режет по <b>SNI/whitelist</b> или агрессивно пробует соединения — REALITY здесь обычно сильнее.</li>
+            <li>Нужны <b>Windows, iOS, роутеры, ТВ-приставки</b> и куча сторонних клиентов.</li>
+            <li>Нужны <b>маршрутизация по доменам/IP/geoip</b>, split-tunnel и несколько пользователей.</li>
+            <li>Хочется <b>панель управления</b> (3x-ui, Marzban и т.п.) и привычные подписки.</li>
+            <li>Нужна <b>проверенная годами</b> экосистема и максимум готовых инструкций.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="compare-section" style="padding-top:8px">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">детально</div>
+          <h2>Сравнение по пунктам</h2>
+        </div>
+        <p class="sub">Таблица без фанатизма: где-то Allotrope объективно проще, где-то Xray объективно сильнее. Плюсы и минусы обеих сторон указаны честно.</p>
+      </div>
+
+      <div class="compare-table-wrap">
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th>Критерий</th>
+              <th>Allotrope (ATP/1)</th>
+              <th>Xray (VLESS + REALITY)</th>
+              <th>Кто сильнее</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="Критерий"><strong>Назначение</strong></td>
+              <td data-label="Allotrope">Готовый self-hosted VPN: сервер + нативные клиенты + ключ подписки + L3/TUN. Заточен под личный сценарий «один VPS — мои устройства».</td>
+              <td data-label="Xray">Универсальное прокси-ядро: VLESS/VMess/Trojan/Shadowsocks, REALITY, XTLS Vision, маршрутизация, панели и сторонние клиенты.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-both">Разные задачи</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Маскировка под трафик</strong></td>
+              <td data-label="Allotrope">TLS 1.3 + WebSocket к своему домену с валидным Let's Encrypt и decoy-сайтом; либо UDP/443 DTLS-SRTP под WebRTC-медиа. Хорошо против «просто заблокировать WireGuard», но домен свой и новый.</td>
+              <td data-label="Xray">VLESS + REALITY использует handshake реального чужого HTTPS-сайта: не нужен свой домен/сертификат, сложнее для SNI-фильтров и активных проб. XTLS Vision уменьшает оверхед TLS-in-TLS.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-x">Xray</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Домен и сертификат</strong></td>
+              <td data-label="Allotrope">Для TLS-режима нужен свой домен с A-записью и Let's Encrypt (установщик сам выпускает). Без домена можно поставить только Media-режим на UDP/443.</td>
+              <td data-label="Xray">REALITY не требует своего домена и сертификата — берёт целевой реальный сайт. Для обычного TLS/WS домен и сертификат нужны, как у всех.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-x">Xray</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Установка и обновление</strong></td>
+              <td data-label="Allotrope">Одна команда <code>curl … | sudo bash</code>: пакеты, бинарник, сертификат, NAT, systemd, ключ подписки. Обновление — <code>sudo atp update</code> с сохранением seed и сертификата.</td>
+              <td data-label="Xray">Ставится бинарником/скриптом/пакетом, дальше нужен JSON-конфиг или панель: UUID, REALITY-ключи, shortId, transport-настройки, клиентские конфиги/подписки. Гибко, но дольше и легче ошибиться.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-a">Allotrope</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Клиенты и платформы</strong></td>
+              <td data-label="Allotrope">Нативные Android (<code>VpnService</code> + виджет 1×1) и macOS (menu bar + helper) с общим UX и мульти-серверами. Windows-клиент в разработке; Linux — CLI/сервер.</td>
+              <td data-label="Xray">Само ядро без GUI; зато клиентов вагон: Windows, macOS, Android, iOS, Linux, роутеры, ТВ — v2rayN, Nekoray, sing-box, Streisand и десятки других. Интерфейс и качество зависят от клиента.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-both">Зависит</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Мульти-серверы и failover</strong></td>
+              <td data-label="Allotrope">Один ключ <code>ATP1-…</code> содержит список серверов с именами. «Авто» выбирает лучший пинг, есть ping-all, ручной выбор и автоматический failover при недоступности активного сервера; 0-RTT resume.</td>
+              <td data-label="Xray">Несколько outbound'ов, балансировщики и observatory в конфиге; в клиентах/панелях — urltest/auto-select и подписки. Гибко, но требует настройки и зависит от выбранного клиента.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-a">Allotrope</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Транспорты</strong></td>
+              <td data-label="Allotrope">Два ориентированных на легенду носителя: TLS 1.3 + WebSocket (TCP/443) и DTLS 1.2 + SRTP (UDP/443, WebRTC-стиль), плюс plain UDP для тестов. Внутри — свой ATP-протокол.</td>
+              <td data-label="Xray">Богатый выбор: VLESS/VMess/Trojan/SS, TLS/REALITY, WebSocket, gRPC, HTTPUpgrade, XHTTP и другие. Можно подбирать транспорт под конкретную сеть и клиент.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-x">Xray</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Шифрование</strong></td>
+              <td data-label="Allotrope">Гибридный handshake X25519 + ML-KEM-768 (постквантовая стойкость), Ed25519-идентичность сервера, внутренние ключи ChaCha20-Poly1305, anti-replay, ротация ключей раз в час. Свой протокол — меньше аудита, чем у Xray.</td>
+              <td data-label="Xray">VLESS полагается на внешний TLS 1.3/REALITY (X25519) + UUID-аутентификацию; XTLS Vision оптимизирует передачу вложенного TLS. Проверено годами, но постквантового KEM по умолчанию нет.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-a">Allotrope</span><span class="win-note">по PQ-крипто</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>IPv6 и маршрутизация</strong></td>
+              <td data-label="Allotrope">Только IPv4-туннель: весь трафик идёт в туннель, IPv6 блокируется, чтобы не было утечек. Split-tunnel по приложениям/доменам и geo-правил нет.</td>
+              <td data-label="Xray">Маршрутизация по доменам, IP, geoip/geosite, разные правила для разных приложений (в клиентах), IPv6 — зависит от конфига и клиента. Для сложных сценариев это огромный плюс.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-x">Xray</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Производительность и потери</strong></td>
+              <td data-label="Allotrope">FEC 4+1 для L3-датаграмм и медиа-шейпинг для UDP-носителя помогают на потерях и мобильных сетях. По чистой скорости и зрелости TCP-стека уступает отлаженному Xray.</td>
+              <td data-label="Xray">XTLS Vision и годы оптимизаций: обычно выше пропускная способность и предсказуемость на TCP, много настроек под железо и сеть. FEC есть в отдельных транспортах (например, mKCP), но не в обычном VLESS+REALITY.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-x">Xray</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Несколько пользователей и панели</strong></td>
+              <td data-label="Allotrope">Один сервер = один ключ/идентичность сервера; отдельного биллинга, панели и per-user статистики нет. Это персональный VPN, а не публичный сервис.</td>
+              <td data-label="Xray">Много пользователей (UUID/пароли), панели 3x-ui, Marzban, Hiddify и др., подписки, статистика, биллинг — целая индустрия вокруг.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-x">Xray</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Зрелость и аудит</strong></td>
+              <td data-label="Allotrope">Молодой проект и собственный протокол: меньше публичного аудита и независимых реализаций. Зато код компактный, прозрачный и быстро развивается.</td>
+              <td data-label="Xray">Годы в продакшене, огромное сообщество, куча гайдов и независимых клиентов. Больше кода и настроек — больше поверхности для ошибок конфигурации.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-x">Xray</span></td>
+            </tr>
+            <tr>
+              <td data-label="Критерий"><strong>Порог входа</strong></td>
+              <td data-label="Allotrope">Почти нулевой: VPS + домен + одна команда + ключ в приложение. Для Media-only домен не нужен вообще.</td>
+              <td data-label="Xray">Средний/высокий: нужно понимать конфиг или ставить панель, следить за версиями клиентов и параметрами REALITY/транспорта.</td>
+              <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-a">Allotrope</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="compare-note">
+        <b>На практике:</b> Xray VLESS + REALITY — отличный выбор, когда главная проблема — жёсткий DPI с SNI-фильтрацией, активными пробами и нежеланием светить свой домен, или когда нужны все платформы и панель. Allotrope — когда нужен личный VPN, который ставится одной командой, живёт в нативных Android/macOS-клиентах, умеет сам выбирать сервер и переключаться на резервный, а снаружи выглядит как обычный HTTPS или WebRTC-медиа. Их не обязательно противопоставлять: можно держать Allotrope основным, а Xray REALITY — резервным на отдельном сервере, если очень хочется перестраховаться.
+      </div>
+    </div>
+  </section>
+
+  <section class="compare-section" style="padding-top:14px">
+    <div class="wrap">
+      <div class="platform-footer-links">
+        <a class="btn btn-primary" href="server.html">Поставить Allotrope →</a>
+        <a class="btn btn-ghost" href="clients.html">Скачать клиенты</a>
+        <a class="btn btn-ghost" href="index.html">← На главную</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Установка</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>
