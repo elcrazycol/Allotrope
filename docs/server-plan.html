@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Параметры VPS, домен и DNS — сервер Allotrope</title>
+<meta name="description" content="Что нужно для сервера Allotrope: KVM VPS, Debian/Ubuntu, CPU/RAM/диск, канал и локация, порты 443/tcp, 443/udp, 80/tcp, 8443/tcp, домен и A-запись, Cloudflare DNS only, Media-only без домена.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs-layout">
+  <aside class="sidebar">
+    <div class="title">Сервер · шаг 1</div>
+    <a href="#vps">VPS и виртуализация</a>
+    <a href="#hardware">Железо и канал</a>
+    <a href="#location">Локация и резерв</a>
+    <a href="#ports">Порты и firewall</a>
+    <a href="#domain">Домен и DNS</a>
+    <a href="#media-only">Без домена: Media-only</a>
+    <a href="#checklist">Чек-лист перед установкой</a>
+    <div class="sep"></div>
+    <a href="server.html">← Все гайды сервера</a>
+    <a href="server-install.html">Дальше: установка →</a>
+  </aside>
+
+  <article class="article">
+    <h1>Параметры VPS, домен и DNS</h1>
+    <p class="article-lead">Сервер Allotrope — это обычный Linux VPS с публичным IPv4, который принимает зашифрованный трафик на 443-м порту и выпускает его в интернет через NAT. Здесь собрано всё, что нужно подготовить до запуска установщика: железо, сеть, порты и домен.</p>
+
+    <h2 id="vps">VPS и виртуализация</h2>
+    <table>
+      <thead><tr><th>Параметр</th><th>Что выбирать</th><th>Почему</th></tr></thead>
+      <tbody>
+        <tr><td><b>Тип виртуализации</b></td><td><b>KVM</b> (полноценная VM). Не OpenVZ, не LXC-контейнер без TUN.</td><td>Нужны <code>/dev/net/tun</code>, <code>CAP_NET_ADMIN</code>, <code>iptables</code>/NAT и собственное ядро для exit-TUN. В OpenVZ/LXC обычно нет <code>/dev/net/tun</code>.</td></tr>
+        <tr><td><b>ОС</b></td><td>Debian 12/13 или Ubuntu 22.04/24.04, чистый минимальный образ x86_64.</td><td>Установщик рассчитан на <code>apt</code> и <code>systemd</code>. На x86_64 ставится готовый бинарник, на ARM64 собирается из исходников.</td></tr>
+        <tr><td><b>Публичный IPv4</b></td><td>Выделенный IPv4. IPv6 для туннеля не используется.</td><td>Клиенты подключаются по IPv4, NAT работает в IPv4. IPv6 на сервере не мешает, но и не нужен для работы.</td></tr>
+        <tr><td><b>Доступ</b></td><td>root по SSH (пароль или ключ) и возможность открывать входящие порты в панели хостинга.</td><td>Установщик запускается от root и настраивает systemd-службы и firewall.</td></tr>
+        <tr><td><b>Локация</b></td><td>Ближе к вам: для РФ обычно Нидерланды, Финляндия, Германия, Швеция, Польша и т.п.</td><td>RTT до сервера — 40–70 мс в EU. Чем дальше, тем выше базовая задержка; для голоса/видео это заметно.</td></tr>
+      </tbody>
+    </table>
+    <div class="note yellow"><b>Проверка TUN:</b> после подключения к VPS выполните <code>ls -l /dev/net/tun</code>. Если устройства нет — это почти наверняка OpenVZ/LXC или урезанный тариф; берите KVM.</div>
+
+    <h2 id="hardware">Железо и канал</h2>
+    <table>
+      <thead><tr><th>Сценарий</th><th>CPU / RAM / диск</th><th>Комментарий</th></tr></thead>
+      <tbody>
+        <tr><td><b>Личный сервер / 1–3 устройства</b></td><td>1 vCPU · 1 ГБ RAM · 10 ГБ SSD</td><td>Минимальный рабочий вариант. Установщик при 1 ГБ RAM сам создаст 2 ГБ swap, если придётся собирать бинарник из исходников.</td></tr>
+        <tr><td><b>Семья / несколько пользователей</b></td><td>2 vCPU · 2–4 ГБ RAM · 15–20 ГБ SSD</td><td>Комфортнее для TLS + Media одновременно, панели, агента и бэкапов. Особенно если сервер — центральный.</td></tr>
+        <tr><td><b>Центральный сервер</b></td><td>2 vCPU · 2 ГБ RAM · 15 ГБ SSD</td><td>На нём крутятся панель, центральная БД, агент и синхронизация всех удалённых серверов. Нагрузка небольшая, но запас по RAM полезен.</td></tr>
+        <tr><td><b>Канал</b></td><td>От 100 Мбит/с, лучше 1 Гбит/с; достаточный месячный лимит трафика</td><td>VPN пропускает через VPS весь ваш трафик. Смотрите на лимит трафика тарифа и на скорость апстрима, а не только на «безлимит».</td></tr>
+        <tr><td><b>Диск и логи</b></td><td>10+ ГБ; не запускайте боевые службы с <code>--verbose</code></td><td>Без <code>--verbose</code> логи минимальны. Пер-пакетные логи на 1 vCPU вызывают фризы.</td></tr>
+        <tr><td><b>Ночная работа</b></td><td>Обычный shared vCPU подходит</td><td>Шифрование ATP/1 лёгкое; основной потребитель — сеть и медиа-шейпинг UDP.</td></tr>
+      </tbody>
+    </table>
+    <div class="note"><b>Сколько трафика реально съедает VPN:</b> столько же, сколько вы скачиваете и отправляете через туннель, плюс небольшой оверхед FEC/заголовков. Для видео в 1080p это ориентировочно 3–6 ГБ в час на устройство.</div>
+
+    <h2 id="location">Локация и резерв</h2>
+    <ul>
+      <li><b>Один сервер</b> — нормальный старт. Для отказоустойчивости лучше два и больше серверов в разных провайдерах/сетях/странах: их можно объединить в одну подписку через центральную панель.</li>
+      <li><b>Не ставьте все серверы у одного хостера</b> в одной подсети: блокировка сети или падение провайдера уронит весь VPN. Разные ASN/дата-центры дают реальный failover.</li>
+      <li><b>Порт 443</b> — основной. Если провайдер режет UDP, останется TLS/WS; если DPI мешает TCP, выручит Media на UDP/443. Клиент в режиме «Авто» сам выберет рабочий протокол.</li>
+      <li><b>Проверьте, что IP не в чёрных списках</b> и что хостер не блокирует входящие 443/tcp, 443/udp и (для мультисервера) 8443/tcp.</li>
+    </ul>
+
+    <h2 id="ports">Порты и firewall</h2>
+    <table>
+      <thead><tr><th>Порт</th><th>Протокол</th><th>Зачем</th><th>Кому открывать</th></tr></thead>
+      <tbody>
+        <tr><td><b>443</b></td><td>TCP</td><td>TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», а также живые подписки <code>/sub/…</code> на том же порту.</td><td>Всем клиентам (интернет).</td></tr>
+        <tr><td><b>443</b></td><td>UDP</td><td>DTLS 1.2 + SRTP Media-носитель, STUN-ответы и шейпинг под WebRTC-медиа.</td><td>Всем клиентам (интернет).</td></tr>
+        <tr><td><b>80</b></td><td>TCP</td><td>Выпуск и продление Let's Encrypt (HTTP-01, certbot standalone). После выпуска можно оставить — нужен для автопродления.</td><td>Let's Encrypt (интернет).</td></tr>
+        <tr><td><b>8443</b></td><td>TCP</td><td>HTTPS-агент для центральной панели и удалённых серверов (TLS тем же сертификатом).</td><td>Только центральному серверу (по IP) или на время настройки.</td></tr>
+        <tr><td><b>22</b></td><td>TCP</td><td>SSH для управления сервером и SSH-туннеля к панели.</td><td>Только вам (по возможности ключ + ограничение по IP).</td></tr>
+        <tr><td><b>8088</b></td><td>TCP</td><td>Встроенная панель. Слушает только <code>127.0.0.1</code>, наружу её открывать <b>не нужно</b>.</td><td>Никому. Доступ через SSH-туннель.</td></tr>
+      </tbody>
+    </table>
+    <div class="note yellow"><b>Порты открываются в двух местах:</b> в панели хостинга (cloud firewall / security group) <b>и</b> в локальном firewall. Если включён <code>ufw</code>, установщик сам откроет 443/tcp, 443/udp, 80/tcp и 8443/tcp. В cloud firewall у хостинга это нужно сделать вручную.</div>
+    <p>Для одного сервера без мультисервера порт 8443 можно закрыть снаружи. Если планируете добавить сервер в центральную панель как удалённый — 8443/tcp должен быть открыт, лучше только с IP центрального сервера.</p>
+
+    <h2 id="domain">Домен и DNS</h2>
+    <p>Для полноценной установки с TLS/WS нужен домен или поддомен, например <code>status.example.com</code>. Это не «сайт» и не веб-сервер: на 443-м порту отвечает сам Allotrope, а сертификат Let's Encrypt выпускается автоматически.</p>
+    <div class="steps compact">
+      <div class="step">
+        <h3>Создайте A-запись</h3>
+        <p>В панели домена: имя <code>status</code> (или любое) → IP вашего VPS. TTL можно оставить по умолчанию.</p>
+      </div>
+      <div class="step">
+        <h3>Отключите proxy, если это Cloudflare</h3>
+        <p>Нужно «DNS only» (серое облако). Оранжевое облако (proxy) не даст пройти HTTP-01 проверке и сломает TLS/WS.</p>
+      </div>
+      <div class="step">
+        <h3>Проверьте, что запись уже обновилась</h3>
+        <div class="code-wrap"><pre><code>dig +short status.example.com
+# должно вывести IP вашего VPS, например:
+# 203.0.113.42</code></pre></div>
+      </div>
+    </div>
+    <div class="note"><b>Email для Let's Encrypt</b> нужен только для уведомлений об истечении сертификата. Можно указать свой или оставить <code>admin@ваш-домен</code>. Продление автоматическое через <code>certbot.timer</code>, а deploy-hook перезапускает <code>atp-tls</code>.</div>
+    <p>Если у домена есть <b>AAAA</b>-запись на другой адрес, лучше удалить её или направить на тот же VPS: проверка Let's Encrypt может пойти по IPv6 и не найти сервер.</p>
+
+    <h2 id="media-only">Без домена: Media-only</h2>
+    <p>Если домена нет, сервер можно поставить в режиме только Media: <b>DTLS 1.2 + SRTP на UDP/443</b>. Для этого при установке оставьте поле домена пустым или передайте флаг <code>--no-tls</code>. Сертификат не нужен, порт 80 не нужен.</p>
+    <div class="note yellow"><b>Ограничения Media-only:</b> нет TLS/WS-носителя и decoy-сайта, нет HTTPS-агента на 8443 для центральной панели и нет живых HTTPS-ссылок подписки. Такой сервер подходит для одиночного использования со <b>статическим ключом</b> <code>ATP1-…</code>; для полноценной панели с подписками и мультисервером нужен домен и TLS-режим.</div>
+
+    <h2 id="checklist">Чек-лист перед установкой</h2>
+    <ul class="checklist">
+      <li>KVM VPS, Debian 12/13 или Ubuntu 22.04/24.04, root-доступ.</li>
+      <li><code>/dev/net/tun</code> существует (<code>ls -l /dev/net/tun</code>).</li>
+      <li>Есть публичный IPv4; вы знаете IP из <code>curl -4 ifconfig.me</code>.</li>
+      <li>Домен (если нужен TLS) направлен A-записью на этот IP, Cloudflare в режиме DNS only.</li>
+      <li>В cloud firewall хостинга открыты <b>TCP 443</b>, <b>UDP 443</b>, <b>TCP 80</b>; для мультисервера — ещё <b>TCP 8443</b>.</li>
+      <li>Порт 80 не занят nginx/apache (certbot standalone должен занять его на время выпуска).</li>
+      <li>Выберите название сервера для списка в клиентах: например, <code>Main</code>, <code>Germany</code>, <code>Sweden</code>.</li>
+    </ul>
+
+    <p style="margin-top:34px"><a class="btn btn-primary" href="server-install.html">Дальше: установка одной командой →</a> <a class="btn btn-ghost" href="server.html">← Все гайды сервера</a></p>
+  </article>
+</div>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>

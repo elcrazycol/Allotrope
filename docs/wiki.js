@@ -24,11 +24,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const path = location.pathname.split('/').pop() || 'index.html';
   const clientPages = ['clients.html', 'android.html', 'macos.html', 'windows.html'];
+  const serverPages = ['server.html', 'server-plan.html', 'server-install.html', 'server-panel.html', 'server-extras.html'];
   document.querySelectorAll('.nav a').forEach((a) => {
     const href = a.getAttribute('href') || '';
     const active = href === path
       || (path === '' && href === 'index.html')
-      || (href === 'clients.html' && clientPages.includes(path));
+      || (href === 'clients.html' && clientPages.includes(path))
+      || (href === 'server.html' && serverPages.includes(path));
     if (active) a.classList.add('active');
   });
 

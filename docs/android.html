@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Allotrope для Android — скачать APK</title>
-<meta name="description" content="Скачать Allotrope для Android: VpnService-клиент, виджет 1×1, честный пинг, несколько серверов и автоматический failover. Последняя версия с GitHub.">
+<meta name="description" content="Скачать Allotrope для Android: VpnService-клиент, виджет 1×1, живые подписки и QR, автообновление 3/6/12 ч, данные подписки на главном экране, несколько серверов и failover. Последняя версия с GitHub.">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <link rel="stylesheet" href="wiki.css">
 </head>
@@ -14,7 +14,7 @@
     <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
     <nav class="nav">
       <a href="index.html">Главная</a>
-      <a href="server.html">Установка сервера</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>
@@ -29,7 +29,7 @@
       <div class="platform-copy">
         <div class="platform-tag">Android · APK</div>
         <h1>Allotrope<br>для <span class="grad">Android</span></h1>
-        <p class="lead">Один переключатель, честный пинг по нажатию и виджет 1×1. VPN, который не мешает и сам возвращается на связь.</p>
+        <p class="lead">Один переключатель, честный пинг по нажатию, виджет 1×1 и живые подписки с QR. VPN, который не мешает, сам обновляет серверы и возвращается на связь.</p>
         <div class="dl-row">
           <a class="dl-btn" href="https://github.com/elcrazycol/Allotrope/releases/latest/download/allotrope-android.apk">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 21h14"/></svg>
@@ -108,6 +108,10 @@
           <p>Нажмите на большой переключатель. Android один раз спросит разрешение на VPN — нажмите «OK». Сервер над переключателем открывает список и «Авто».</p>
         </div>
         <div class="step">
+          <h3>Пользуйтесь подпиской и панелью</h3>
+          <p>В настройках можно выбрать интервал автообновления подписки 3 / 6 / 12 ч, включить строку с пользователем, реальным расходом и сроком на главном экране, а в списке серверов нажать «Обновить» для ручного обновления. В центральной панели видны активные устройства с именем этого телефона и можно отключить одно устройство. Подробнее — <a href="server-panel.html">панель и мультисервер</a>.</p>
+        </div>
+        <div class="step">
           <h3>Добавьте виджет</h3>
           <p>Долгое нажатие на рабочий стол → «Виджеты» → Allotrope → перетащите квадрат 1×1. Тап по нему включает и выключает VPN мгновенно.</p>
         </div>
@@ -115,7 +119,7 @@
 
       <h2 style="margin-top:44px">Экраны</h2>
       <div class="phone-grid">
-        <figure class="figure"><img src="img/phone-setup.png" alt="Экран ключа подписки"><figcaption>Ключ подписки</figcaption></figure>
+        <figure class="figure"><img src="img/phone-setup.png" alt="Экран ключа или ссылки подписки"><figcaption>Ключ или ссылка подписки</figcaption></figure>
         <figure class="figure"><img src="img/phone-main.png" alt="Главный экран"><figcaption>Отключено</figcaption></figure>
         <figure class="figure"><img src="img/phone-connected.png" alt="Подключено"><figcaption>Подключено · пинг</figcaption></figure>
         <figure class="figure"><img src="img/phone-server-picker.png" alt="Выбор сервера"><figcaption>Выбор сервера</figcaption></figure>
@@ -126,10 +130,13 @@
         <figure class="figure"><img src="img/widget-on.png" alt="Виджет включен"><figcaption>Виджет подключён — цветной логотип</figcaption></figure>
       </div>
 
+      <div class="note green"><b>Возможности v0.10.0:</b> приём ссылки подписки и статического ключа <code>ATP1-…</code>, сканирование QR из панели, автообновление 3/6/12 часов, ручное «Обновить» в выборе серверов, реальный расход/лимит и срок в строке на главном экране, имя устройства в панели. Для списка устройств и кика по одному на удалённом сервере нужен агент v0.10.0+.</div>
+
       <div class="platform-footer-links">
         <a class="btn btn-ghost" href="clients.html">← Все клиенты</a>
         <a class="btn btn-ghost" href="macos.html">macOS-клиент →</a>
-        <a class="btn btn-ghost" href="server.html">Установка сервера →</a>
+        <a class="btn btn-ghost" href="server-panel.html">Панель и подписки →</a>
+        <a class="btn btn-ghost" href="server.html">Документация сервера →</a>
       </div>
     </div>
   </section>
@@ -141,7 +148,7 @@
     <div class="links">
       <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
-      <a href="server.html">Установка</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>

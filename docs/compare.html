@@ -14,7 +14,7 @@
     <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
     <nav class="nav">
       <a href="index.html">Главная</a>
-      <a href="server.html">Установка сервера</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>
@@ -39,11 +39,12 @@
               <h2>Allotrope</h2>
             </div>
           </div>
-          <p>Готовый личный VPN: свой VPS, одна команда установки, нативные клиенты и ключ подписки, в котором уже есть авто-выбор и failover.</p>
+          <p>Готовый личный VPN: свой VPS, одна команда установки, нативные клиенты, встроенная панель с живыми подписками и агентами, авто-выбор и failover.</p>
           <ul class="vs-points">
             <li>Одна команда на сервер + нативные Android и macOS</li>
             <li>TLS/WS с decoy-сайтом и второй носитель — DTLS-SRTP Media на UDP/443</li>
             <li>Мульти-серверы в одном ключе, «Авто», ping-all и автоматический failover</li>
+            <li>Панель на localhost: пользователи, квоты, живые подписки и QR, устройства, агенты 8443 и бэкапы</li>
             <li>Постквантовый handshake X25519 + ML-KEM-768 и внутренний ATP-AEAD</li>
           </ul>
         </div>
@@ -91,7 +92,7 @@
         <div class="verdict-card allotrope">
           <span class="verdict-label">Allotrope — если…</span>
           <ul>
-            <li>Нужен <b>личный VPN</b> для себя/семьи, а не прокси-комбайн с панелью и биллингом.</li>
+            <li>Нужен <b>личный VPN</b> для себя/семьи с готовой панелью и живыми подписками, а не прокси-комбайн с биллингом.</li>
             <li>Хочется поставить сервер <b>одной командой</b> и забыть про JSON-конфиги.</li>
             <li>Нужны <b>нативные Android и macOS</b> с виджетом, меню-баром и нормальным UX.</li>
             <li>Нужны <b>несколько серверов в одном ключе</b> и автоматический failover без ручного выбора.</li>
@@ -106,7 +107,7 @@
             <li>Провайдер режет по <b>SNI/whitelist</b> или агрессивно пробует соединения — REALITY здесь обычно сильнее.</li>
             <li>Нужны <b>Windows, iOS, роутеры, ТВ-приставки</b> и куча сторонних клиентов.</li>
             <li>Нужны <b>маршрутизация по доменам/IP/geoip</b>, split-tunnel и несколько пользователей.</li>
-            <li>Хочется <b>панель управления</b> (3x-ui, Marzban и т.п.) и привычные подписки.</li>
+            <li>Хочется привычную панель <b>3x-ui / Marzban</b>, биллинг или экосистему готовых конфигов.</li>
             <li>Нужна <b>проверенная годами</b> экосистема и максимум готовых инструкций.</li>
           </ul>
         </div>
@@ -167,7 +168,7 @@
             </tr>
             <tr>
               <td data-label="Критерий"><strong>Мульти-серверы и failover</strong></td>
-              <td data-label="Allotrope">Один ключ <code>ATP1-…</code> содержит список серверов с именами. «Авто» выбирает лучший пинг, есть ping-all, ручной выбор и автоматический failover при недоступности активного сервера; 0-RTT resume.</td>
+              <td data-label="Allotrope">Один ключ <code>ATP1-…</code> или живая ссылка подписки содержит список серверов с именами. «Авто» выбирает лучший пинг, есть ping-all, ручной выбор и автоматический failover; 0-RTT resume. Центральная панель добавляет серверы через агент 8443, синхронизирует пользователей и делит общую квоту.</td>
               <td data-label="Xray">Несколько outbound'ов, балансировщики и observatory в конфиге; в клиентах/панелях — urltest/auto-select и подписки. Гибко, но требует настройки и зависит от выбранного клиента.</td>
               <td data-label="Кто сильнее" class="verdict-cell"><span class="win win-a">Allotrope</span></td>
             </tr>
@@ -240,7 +241,7 @@
     <div class="links">
       <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
-      <a href="server.html">Установка</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>

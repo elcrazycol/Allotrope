@@ -20,7 +20,7 @@
 curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash
 ```
 
-Пошаговая инструкция с картинками: **[Wiki — установка сервера](https://elcrazycol.github.io/Allotrope/server.html)** · [Клиенты](https://elcrazycol.github.io/Allotrope/clients.html) · [Помощь](https://elcrazycol.github.io/Allotrope/troubleshooting.html)
+Документация сервера: **[Wiki — сервер Allotrope](https://elcrazycol.github.io/Allotrope/server.html)** · [Параметры VPS и домен](https://elcrazycol.github.io/Allotrope/server-plan.html) · [Установка](https://elcrazycol.github.io/Allotrope/server-install.html) · [Панель, подписки и мультисервер](https://elcrazycol.github.io/Allotrope/server-panel.html) · [Обслуживание и аддоны](https://elcrazycol.github.io/Allotrope/server-extras.html) · [Клиенты](https://elcrazycol.github.io/Allotrope/clients.html) · [Помощь](https://elcrazycol.github.io/Allotrope/troubleshooting.html)
 
 Без интерактива:
 

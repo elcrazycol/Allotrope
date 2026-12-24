@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Allotrope — личный VPN-сервер за одну команду</title>
-<meta name="description" content="Allotrope (ATP/1) — открытый self-hosted туннель для жёстких блокировок: установка сервера одной командой, клиенты для Android и macOS, TLS/WS + DTLS-SRTP.">
+<meta name="description" content="Allotrope (ATP/1) — открытый self-hosted VPN для жёстких блокировок: установка сервера одной командой, встроенная панель с живыми подписками и агентами, клиенты для Android и macOS, TLS/WS + DTLS-SRTP.">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <link rel="stylesheet" href="wiki.css">
 </head>
@@ -14,7 +14,7 @@
     <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
     <nav class="nav">
       <a href="index.html">Главная</a>
-      <a href="server.html">Установка сервера</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>
@@ -29,7 +29,7 @@
       <div>
         <div class="eyebrow">open source · self-hosted · ATP/1</div>
         <h1>Личный VPN-сервер<br><span class="grad">за одну команду</span></h1>
-        <p class="lead">Allotrope — устойчивый к DPI туннель для жёстких блокировок. Один VPS, один ключ подписки, ноль ручной настройки: TLS/WS под видом обычного HTTPS и DTLS-SRTP под видом WebRTC-медиа.</p>
+        <p class="lead">Allotrope — устойчивый к DPI туннель для жёстких блокировок. Один VPS, встроенная панель с живыми подписками и ноль ручной настройки: TLS/WS под видом обычного HTTPS и DTLS-SRTP под видом WebRTC-медиа.</p>
         <div class="actions">
           <a class="btn btn-primary" href="server.html">Установить сервер →</a>
           <a class="btn btn-ghost" href="clients.html">Клиенты Android / macOS</a>
@@ -76,8 +76,8 @@
         <article class="minimal-item">
           <span class="num">04</span>
           <div>
-            <h3>Клиенты как часы</h3>
-            <p>Минималистичные Android и macOS клиенты. Один ключ <code>ATP1-…</code> может содержать несколько серверов: «Авто» по лучшему пингу или ручной выбор.</p>
+            <h3>Панель, подписки и клиенты</h3>
+            <p>Встроенная панель на <code>127.0.0.1:8088</code>: пользователи, квоты, устройства, агенты и живые ссылки подписки с QR. Android и macOS сами обновляют серверы, расход и срок действия.</p>
           </div>
         </article>
       </div>
@@ -109,6 +109,7 @@
             <li>Одна команда на сервер + нативные Android/macOS</li>
             <li>Свой домен, decoy-сайт, TLS/WS и DTLS-SRTP Media</li>
             <li>Авто-выбор и автоматический failover серверов</li>
+            <li>Панель, живые подписки, устройства и агенты</li>
             <li>Постквантовый handshake X25519 + ML-KEM-768</li>
           </ul>
         </div>
@@ -140,7 +141,7 @@
       <div class="steps">
         <div class="step">
           <h3>Арендуйте KVM VPS и направьте домен на его IP</h3>
-          <p>Минимум: 1 vCPU, 1 ГБ RAM, Debian 12/13 или Ubuntu 22.04/24.04. Откройте входящие <b>TCP 443</b>, <b>UDP 443</b> и <b>TCP 80</b> (для Let's Encrypt). A-запись домена должна указывать на IP сервера.</p>
+          <p>Минимум: 1 vCPU, 1 ГБ RAM, Debian 12/13 или Ubuntu 22.04/24.04. Откройте входящие <b>TCP 443</b>, <b>UDP 443</b> и <b>TCP 80</b> (для Let's Encrypt); для мультисервера понадобится ещё <b>TCP 8443</b> для агента. A-запись домена должна указывать на IP сервера.</p>
         </div>
         <div class="step">
           <h3>Выполните одну команду под root</h3>
@@ -148,11 +149,53 @@
           <p>Скрипт спросит домен, email и название сервера. Без домена можно поставить только Media-режим: добавьте флаг <code>--no-tls</code>.</p>
         </div>
         <div class="step">
-          <h3>Вставьте ключ подписки в клиент</h3>
-          <p>В конце установки появится ключ <code>ATP1-…</code> (он же лежит в <code>/etc/allotrope/subscription.txt</code>). Вставьте его в Android-приложение или macOS-клиент и нажмите переключатель.</p>
+          <h3>Подключите клиент</h3>
+          <p>В панели создайте пользователя и скопируйте <b>ссылку подписки</b> или QR (либо статический ключ <code>ATP1-…</code> из <code>/etc/allotrope/subscription.txt</code>). Вставьте в Android/macOS-клиент или отсканируйте QR и нажмите переключатель.</p>
         </div>
       </div>
-      <p><a class="btn btn-primary" href="server.html">Полная пошаговая инструкция →</a></p>
+      <p><a class="btn btn-primary" href="server-plan.html">Начать с параметров VPS →</a> <a class="btn btn-ghost" href="server-install.html">Сразу к установке</a></p>
+    </div>
+  </section>
+
+  <section class="section" style="padding-top:10px">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">документация сервера</div>
+          <h2>Четыре гайда вместо одной простыни</h2>
+        </div>
+        <p class="sub">Всё, что нужно знать про серверную часть: от выбора VPS и DNS до панели, мультисервера, обновлений, логов, безопасности и аддонов.</p>
+      </div>
+      <div class="doc-cards">
+        <a class="doc-card" href="server-plan.html">
+          <span class="num">01</span>
+          <span class="kicker">Перед установкой</span>
+          <h3>Параметры VPS, домен и DNS</h3>
+          <p>KVM, Debian/Ubuntu, CPU/RAM/диск, канал и локация, порты 443/tcp, 443/udp, 80/tcp, 8443/tcp, домен и A-запись, Cloudflare DNS only, Media-only без домена.</p>
+          <span class="go">Открыть →</span>
+        </a>
+        <a class="doc-card green" href="server-install.html">
+          <span class="num">02</span>
+          <span class="kicker">Одна команда</span>
+          <h3>Установка сервера</h3>
+          <p>Команда сверху страницы, вопросы установщика, флаги и неинтерактивный режим, что делает скрипт, ключ и первая подписка, проверка служб и обновление.</p>
+          <span class="go">Открыть →</span>
+        </a>
+        <a class="doc-card" href="server-panel.html">
+          <span class="num">03</span>
+          <span class="kicker">Панель · подписки · агенты</span>
+          <h3>Панель, подписки и мультисервер</h3>
+          <p>Вход через SSH-туннель, пользователи, квоты, сроки, устройства и кик, живые ссылки подписки и QR, добавление серверов по агенту 8443, общая квота, бэкапы.</p>
+          <span class="go">Открыть →</span>
+        </a>
+        <a class="doc-card green" href="server-extras.html">
+          <span class="num">04</span>
+          <span class="kicker">Обслуживание и развитие</span>
+          <h3>Клиенты, обновления, логи и аддоны</h3>
+          <p>Советы для Android/macOS, <code>atp update</code>, журналы и диагностика, восстановление из бэкапа, безопасность, API для интеграций и идеи проектов сообщества.</p>
+          <span class="go">Открыть →</span>
+        </a>
+      </div>
     </div>
   </section>
 </main>
@@ -163,7 +206,7 @@
     <div class="links">
       <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
-      <a href="server.html">Установка</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Установка сервера Allotrope — одна команда</title>
+<meta name="description" content="Установка сервера Allotrope одной командой на Debian/Ubuntu VPS: вопросы установщика, флаги --domain/--email/--name/--yes/--no-tls, что делает скрипт, ключ подписки, проверка и обновление.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs-layout">
+  <aside class="sidebar">
+    <div class="title">Сервер · шаг 2</div>
+    <a href="#command">Одна команда</a>
+    <a href="#questions">Что спросит установщик</a>
+    <a href="#flags">Флаги и неинтерактивный режим</a>
+    <a href="#what">Что делает скрипт</a>
+    <a href="#key">Ключ и подписка</a>
+    <a href="#check">Проверка после установки</a>
+    <a href="#update">Обновление и переустановка</a>
+    <div class="sep"></div>
+    <a href="server-plan.html">← Параметры VPS и домена</a>
+    <a href="server-panel.html">Дальше: панель и мультисервер →</a>
+  </aside>
+
+  <article class="article">
+    <h1>Установка сервера</h1>
+    <p class="article-lead">Одна команда на чистом Debian/Ubuntu VPS: пакеты, бинарник, сертификат, NAT, systemd-службы, база пользователей и встроенная панель. Установка занимает ~10 минут, большая часть — ожидание Let's Encrypt или сборки из исходников.</p>
+
+    <h2 id="command">Одна команда</h2>
+    <p>Подключитесь к VPS под root и выполните:</p>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash</code></pre></div>
+    <div class="note green"><b>Повторный запуск безопасен:</b> установщик сохраняет идентичность сервера (<code>/etc/allotrope/key.txt</code>), сертификат, базы пользователей (<code>users.db</code>, <code>central.db</code>), токены панели/агента и шаблон подписки. Его можно использовать как обновление.</div>
+    <div class="note yellow">Перед запуском убедитесь, что открыты <b>TCP 443</b>, <b>UDP 443</b> и <b>TCP 80</b> в firewall хостинга, а A-запись домена указывает на IP VPS (если ставите TLS-режим). Для мультисервера понадобится ещё <b>TCP 8443</b>. Подробности — в <a href="server-plan.html">параметрах VPS и DNS</a>.</div>
+
+    <h2 id="questions">Что спросит установщик</h2>
+    <p>В интерактивном режиме скрипт задаёт три вопроса (Enter — значение по умолчанию):</p>
+    <table>
+      <thead><tr><th>Вопрос</th><th>Что ввести</th></tr></thead>
+      <tbody>
+        <tr><td><b>Domain</b></td><td><code>status.example.com</code> — ваш домен с A-записью на этот VPS. Оставьте пустым, чтобы поставить Media-only без домена и сертификата.</td></tr>
+        <tr><td><b>Server name</b></td><td>Название для списка серверов в клиентах и подписях: <code>Allotrope</code>, <code>Main</code>, <code>Germany</code>, <code>Sweden</code>.</td></tr>
+        <tr><td><b>Email for Let's Encrypt</b></td><td>Email для уведомлений об истечении сертификата (только если задан домен). Можно оставить <code>admin@ваш-домен</code>.</td></tr>
+      </tbody>
+    </table>
+    <p>После ответов скрипт проверит DNS, поставит пакеты, выпустит сертификат, настроит службы и в конце напечатает ключ подписки, токены и подсказки.</p>
+
+    <h2 id="flags">Флаги и неинтерактивный режим</h2>
+    <p>Для скриптов, автоматизации или установки без вопросов:</p>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash -s -- \
+  --domain status.example.com \
+  --email you@example.com \
+  --name "Main" \
+  --yes</code></pre></div>
+    <table>
+      <thead><tr><th>Флаг</th><th>Что делает</th></tr></thead>
+      <tbody>
+        <tr><td><code>--domain &lt;name&gt;</code></td><td>Домен для TLS/WS и сертификата. Если не указан (или передан <code>--no-tls</code>) — только Media UDP/443.</td></tr>
+        <tr><td><code>--email &lt;address&gt;</code></td><td>Email для Let's Encrypt. Нужен только с доменом.</td></tr>
+        <tr><td><code>--name &lt;name&gt;</code></td><td>Название сервера в подписке/клиентах (по умолчанию <code>Allotrope</code>).</td></tr>
+        <tr><td><code>--no-tls</code></td><td>Установить только Media-носитель (DTLS-SRTP UDP/443), без домена и certbot.</td></tr>
+        <tr><td><code>--yes</code></td><td>Не задавать вопросов. Все обязательные параметры должны быть переданы флагами или сохранены с прошлой установки.</td></tr>
+        <tr><td><code>--force-dns</code></td><td>Не прерываться, если домен ещё не резолвится в IP сервера (используйте, только если уверены в DNS).</td></tr>
+      </tbody>
+    </table>
+    <p>Те же значения можно передать через переменные окружения: <code>ATP_DOMAIN</code>, <code>ATP_EMAIL</code>, <code>ATP_NAME</code>, <code>ATP_NO_TLS=1</code>, <code>ATP_NONINTERACTIVE=1</code>, <code>ATP_FORCE_DNS=1</code>, <code>ATP_PUBLIC_IP</code>.</p>
+    <p>Пример Media-only без домена:</p>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash -s -- --no-tls --name "Media only" --yes</code></pre></div>
+    <div class="note yellow">Если домен ещё не успел разрезолвиться, установщик остановится и попросит подождать. Для Cloudflare с оранжевым облаком (proxy) сертификат не выпустится — включите «DNS only».</div>
+
+    <h2 id="what">Что именно делает скрипт</h2>
+    <ol>
+      <li>Проверяет Debian/Ubuntu, root, systemd и <code>/dev/net/tun</code>, сверяет DNS домена с публичным IP сервера.</li>
+      <li>Ставит пакеты: <code>ca-certificates</code>, <code>curl</code>, <code>iproute2</code>, <code>iptables</code>, <code>openssl</code>, <code>procps</code>, <code>sqlite3</code>; с доменом — ещё <code>certbot</code>.</li>
+      <li>Скачивает готовый бинарник <code>atp-linux-x86_64</code> из GitHub Releases. Для ARM64 или если бинарник недоступен — ставит Rust, при необходимости создаёт swap и собирает <code>atp</code> из исходников.</li>
+      <li>Создаёт или сохраняет идентичность сервера в <code>/etc/allotrope/key.txt</code> (seed + pubkey) и <code>seed.env</code>.</li>
+      <li>Выпускает сертификат Let's Encrypt на домен (certbot standalone, порт 80) и добавляет deploy-hook, который перезапускает <code>atp-tls</code> при продлении.</li>
+      <li>Настраивает NAT и forwarding: <code>net.ipv4.ip_forward=1</code>, MASQUERADE и MSS-clamp для подсетей <code>10.7.0.0/24</code> (TLS) и <code>10.8.0.0/24</code> (Media), служба <code>atp-nat.service</code>.</li>
+      <li>Создаёт systemd-службы <code>atp-nat</code>, <code>atp-media</code> (UDP/443, DTLS-SRTP, voice-шейпинг) и <code>atp-tls</code> (TCP/443, TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», панель, центральная БД и агент 8443).</li>
+      <li>Генерирует токены: админ-панели <code>/etc/allotrope/panel.token</code> и агента <code>/etc/allotrope/agent.token</code> (chmod 600).</li>
+      <li>Создаёт базу пользователей <code>/etc/allotrope/users.db</code>, центральную БД <code>/etc/allotrope/central.db</code>, пользователя <code>owner</code> (16 устройств, без лимита) и шаблон ключа <code>/etc/allotrope/subscription.txt</code>.</li>
+      <li>Настраивает ежедневный бэкап SQLite-баз и конфигов в <code>/var/backups/allotrope</code> (таймер <code>atp-backup.timer</code>, 03:30, хранение 30 дней).</li>
+      <li>Открывает 443/tcp, 443/udp, 80/tcp и 8443/tcp в <code>ufw</code>, если он активен, запускает службы и печатает итоговую сводку.</li>
+    </ol>
+
+    <h2 id="key">Ключ и подписка</h2>
+    <p>В конце установки вы увидите примерно такой вывод:</p>
+    <div class="code-wrap"><pre class="no-copy"><code>============================================================
+  Allotrope server is ready!
+============================================================
+  Name:     Main
+  Address:  status.example.com
+  Carriers: TLS/WS TCP 443 + Media UDP 443
+  Public key: 9f3c1a8e...c2e7b4d
+
+  Subscription key (paste it into the Android/macOS client):
+
+ATP1-eyJ2Ijoi...
+
+  Saved to: /etc/allotrope/subscription.txt
+  Show again:  sudo cat /etc/allotrope/subscription.txt
+  Panel:       http://127.0.0.1:8088
+  Panel token: sudo cat /etc/allotrope/panel.token
+  Agent token: sudo cat /etc/allotrope/agent.token</code></pre></div>
+    <p>Ключ <code>ATP1-…</code> — компактная base64url-строка: внутри адрес сервера, публичный ключ Ed25519, параметры TLS/WS и Media, адреса туннеля и FEC. Приватного ключа (seed) там нет, но ключ даёт доступ к вашему VPN — не публикуйте его без необходимости.</p>
+    <p>Показать ключ позже:</p>
+    <div class="code-wrap"><pre><code>sudo cat /etc/allotrope/subscription.txt</code></pre></div>
+    <div class="note green"><b>Дальше лучше работать через панель:</b> у каждого пользователя появится персональная <b>ссылка подписки</b> <code>https://ваш-домен/sub/…</code> и QR. Клиент по ней сам обновляет ключ, серверы, расход трафика и срок действия. Установочный ключ <code>owner</code> тоже можно вставить вручную. Как открыть панель и создать пользователей — в <a href="server-panel.html">следующем гайде</a>.</div>
+    <div class="note">Для сервера без домена (Media-only) автоматические HTTPS-ссылки подписки и агент 8443 недоступны: используйте статический ключ из <code>/etc/allotrope/subscription.txt</code>.</div>
+
+    <h2 id="check">Проверка после установки</h2>
+    <p>Все службы должны быть активны:</p>
+    <div class="code-wrap"><pre><code>systemctl is-active atp-nat atp-media atp-tls
+# active
+# active
+# active
+systemctl is-active atp-backup.timer
+# active</code></pre></div>
+    <p>Порты слушаются:</p>
+    <div class="code-wrap"><pre><code>ss -lntup | grep -E ':443|:8443'
+# tcp 0.0.0.0:443 atp
+# udp 0.0.0.0:443 atp
+# tcp 0.0.0.0:8443 atp   (агент для мультисервера)</code></pre></div>
+    <p>Decoy-сайт отвечает на домене (проверка с самого сервера, без выхода наружу):</p>
+    <div class="code-wrap"><pre><code>curl -fsS --resolve status.example.com:443:127.0.0.1 https://status.example.com/ | grep -o '&lt;title&gt;[^&lt;]*&lt;/title&gt;'
+# &lt;title&gt;Kestrel Metrics — Status&lt;/title&gt;</code></pre></div>
+    <p>И снаружи (с вашего компьютера):</p>
+    <div class="code-wrap"><pre><code>curl -sS https://status.example.com/ -o /dev/null -w '%{http_code}\n'
+# 200</code></pre></div>
+    <p>Проверка API агента с сервера (без вывода токена):</p>
+    <div class="code-wrap"><pre><code>sudo sh -c 'curl -sS --resolve status.example.com:8443:127.0.0.1 \
+  -H "Authorization: Bearer $(cat /etc/allotrope/agent.token)" \
+  https://status.example.com:8443/agent/info' | head -c 300; echo</code></pre></div>
+    <p>Проверка входа в панель по SSH-туннелю описана в <a href="server-panel.html#login">гайде по панели</a>. Если что-то не поднялось — смотрите <a href="troubleshooting.html">раздел помощи</a> и логи:</p>
+    <div class="code-wrap"><pre><code>journalctl -u atp-tls -u atp-media -u atp-nat -n 100 --no-pager</code></pre></div>
+    <div class="note red"><b>Никогда не запускайте боевые atp-tls/atp-media с <code>--verbose</code>.</b> Пер-пакетные логи на 1 vCPU под нагрузкой переполняют journald и вызывают фризы на несколько секунд. <code>--verbose</code> — только коротко для отладки.</div>
+
+    <h2 id="update">Обновление и переустановка</h2>
+    <p>Обновить бинарник, systemd-юниты и перезапустить службы одной командой:</p>
+    <div class="code-wrap"><pre><code>sudo atp update</code></pre></div>
+    <p>Команда скачивает свежий установщик и запускает его в неинтерактивном режиме: заменяет <code>/usr/local/bin/atp</code>, обновляет юниты и перезапускает <code>atp-nat</code>, <code>atp-media</code>, <code>atp-tls</code>. Идентичность, сертификат, пользователи, центральная БД, ключи и токены сохраняются; новые таблицы/колонки в SQLite добавляются автоматически.</p>
+    <p>Повторный запуск установщика вручную делает то же самое:</p>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash</code></pre></div>
+    <p>Проверить версию:</p>
+    <div class="code-wrap"><pre><code>atp --version</code></pre></div>
+    <p>Если на сервере несколько VPS, обновляйте <b>все</b>: новые возможности клиентов (например, устройства и кик по одному) требуют агента v0.10.0+, а совместимость старых серверов с новыми клиентами сохраняется.</p>
+
+    <p style="margin-top:34px"><a class="btn btn-primary" href="server-panel.html">Дальше: панель, подписки и мультисервер →</a> <a class="btn btn-ghost" href="server-plan.html">← Параметры VPS и домена</a></p>
+  </article>
+</div>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>

@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Обслуживание, логи, безопасность и аддоны — Allotrope</title>
+<meta name="description" content="Советы по клиентам Android и macOS, обновления сервера и приложений, логи и диагностика, правила безопасности, API для интеграций и идеи для аддонов и проектов сообщества Allotrope.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs-layout">
+  <aside class="sidebar">
+    <div class="title">Сервер · шаг 4</div>
+    <a href="#clients">Советы по клиентам</a>
+    <a href="#updates">Обновления</a>
+    <a href="#logs">Логи и диагностика</a>
+    <a href="#security">Безопасность</a>
+    <a href="#addons">Аддоны, API и проекты</a>
+    <a href="#roadmap">Что дальше</a>
+    <div class="sep"></div>
+    <a href="server-panel.html">← Панель и мультисервер</a>
+    <a href="troubleshooting.html">Решение проблем →</a>
+  </aside>
+
+  <article class="article">
+    <h1>Клиенты, обновления, логи, безопасность и дополнения</h1>
+    <p class="article-lead">Сервер уже работает — здесь всё, что нужно для спокойной эксплуатации: как подключить и настроить приложения, как обновляться без потерь, куда смотреть в логах, как не потерять доступ и что можно строить поверх Allotrope.</p>
+
+    <h2 id="clients">Советы по клиентам</h2>
+    <div class="two-col">
+      <div>
+        <h3 style="margin-top:0">Android</h3>
+        <ul>
+          <li><b>Скачивание:</b> APK из <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> или кнопки на <a href="android.html">странице Android</a>. Нужен Android 8.0+ (arm64-v8a).</li>
+          <li><b>Ввод:</b> вставьте ключ <code>ATP1-…</code> или <b>ссылку подписки</b> <code>https://домен/sub/…</code>, либо отсканируйте QR из панели кнопкой сканера рядом с полем ввода.</li>
+          <li><b>Автообновление:</b> Настройки → «Обновление подписки» → 3 / 6 / 12 часов (по умолчанию 3 ч). Ручное обновление — кнопка «Обновить» в панели выбора серверов.</li>
+          <li><b>Главный экран:</b> в настройках можно включить строку с именем пользователя, трафиком и сроком действия — для подписки показывается реальный расход (<code>500 МБ / 1 ГБ</code>).</li>
+          <li><b>Протокол «Авто»</b> сам проверяет TLS и Media и переключается при обрыве; можно закрепить TLS или Media вручную.</li>
+          <li><b>Виджет 1×1</b> включает/выключает VPN без открытия приложения. Если виджет ведёт себя странно после обновления APK — удалите его с экрана и добавьте заново.</li>
+          <li><b>Android 13+:</b> разрешите уведомления, чтобы видеть постоянную строку VPN; при агрессивной экономии батареи разрешите приложению работу в фоне.</li>
+          <li><b>Устройство в панели:</b> имя вроде <code>Android · Pixel 8 · abcd</code> генерируется один раз и передаётся серверу для списка устройств.</li>
+        </ul>
+      </div>
+      <div>
+        <h3 style="margin-top:0">macOS</h3>
+        <ul>
+          <li><b>Скачивание:</b> <code>Allotrope-macOS.zip</code> из Releases или кнопки на <a href="macos.html">странице macOS</a>. Распакуйте и перетащите <code>Allotrope.app</code> в «Программы».</li>
+          <li><b>Ad-hoc подпись:</b> если macOS ругается, правый клик по приложению → «Открыть» или <code>xattr -dr com.apple.quarantine /Applications/Allotrope.app</code>.</li>
+          <li><b>Ввод:</b> ключ <code>ATP1-…</code> или ссылка подписки (QR сканировать нечем — скопируйте ссылку из панели).</li>
+          <li><b>Автообновление:</b> в настройках 3 / 6 / 12 часов; вручную — «Обновить подписку» в поповере.</li>
+          <li><b>Поповер:</b> переключатель, статус, пинг, сервер из панели, строка метаданных (<code>alice · 500 МБ / 1 ГБ · до …</code>), обновление подписки, настройки.</li>
+          <li><b>Helper:</b> устанавливается один раз с паролем администратора; поднимает <code>utun</code>, маршруты, DNS <code>1.1.1.1</code> и отключает IPv6 на время подключения, возвращая настройки при отключении.</li>
+          <li><b>Конфликты:</b> другие TUN-VPN (Clash/Mihomo, Amnezia, WireGuard и т.п.) могут перехватывать маршрут. Выключайте их на время подключения Allotrope.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="note"><b>Windows:</b> нативного клиента пока нет — он в разработке на Wintun. Сервер, подписки и протокол уже готовы; следите за <a href="windows.html">страницей Windows</a> и Releases.</div>
+    <div class="note green"><b>Быстрая проверка туннеля:</b> после подключения откройте <code>https://ifconfig.me</code> — должен показать IP вашего VPS. Пинг по нажатию на «Пинг — нажми» (Android) или строка пинга в поповере (macOS) показывает RTT до активного сервера.</div>
+
+    <h2 id="updates">Обновления</h2>
+    <h3>Сервер</h3>
+    <div class="code-wrap"><pre><code># обновить бинарник, юниты и перезапустить службы
+sudo atp update
+
+# или повторно запустить установщик
+curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash
+
+# проверить версию
+atp --version</code></pre></div>
+    <p><code>sudo atp update</code> скачивает свежий установщик и запускает его в неинтерактивном режиме. Сохраняются:</p>
+    <ul>
+      <li>идентичность сервера (<code>/etc/allotrope/key.txt</code>, <code>seed.env</code>) и публичный ключ;</li>
+      <li>сертификат Let's Encrypt и настройки домена/почты/имени (<code>install.env</code>);</li>
+      <li>базы <code>users.db</code> и <code>central.db</code>, пользователи, ключи, подписки, usage;</li>
+      <li>токены панели/агента, шаблон подписки, резервные копии.</li>
+    </ul>
+    <p>Новые поля/таблицы SQLite добавляются миграциями автоматически. Если обновляете несколько серверов — обновляйте все: центральная панель и агенты должны быть одной актуальной версии (для устройств и кика по одному нужен агент v0.10.0+; старые серверы продолжают работать с новыми клиентами).</p>
+    <div class="note yellow"><b>Перед крупным обновлением</b> можно вручную запустить <code>sudo /usr/local/sbin/atp-backup.sh</code> и убедиться, что свежий бэкап лежит в <code>/var/backups/allotrope</code>. Автоматический бэкап также идёт ежедневно в 03:30.</div>
+
+    <h3>Клиенты</h3>
+    <div class="code-wrap"><pre><code># Android: установить/обновить поверх, данные и настройки сохраняются
+adb install -r allotrope-android.apk</code></pre></div>
+    <p>APK и macOS-архив всегда лежат в <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">последнем релизе GitHub</a>. Версия показывается на страницах <a href="android.html">Android</a> и <a href="macos.html">macOS</a> (значок версии подтягивается из GitHub API), а также в <code>adb shell dumpsys package wtfchan.allotrope.android | grep versionName</code>.</p>
+    <ul>
+      <li>При обновлении Android поверх старого APK ключ, подписка, выбранный сервер и настройки сохраняются.</li>
+      <li>Для macOS замените <code>Allotrope.app</code> в «Программах» новой версией; helper обновится при необходимости.</li>
+      <li>Формат ключей <code>ATP1-…</code> v3 и старые <code>v1/v2</code> совместимы; ссылки подписки работают с клиентами v0.10.0+.</li>
+    </ul>
+
+    <h2 id="logs">Логи и диагностика</h2>
+    <p>Состояние служб:</p>
+    <div class="code-wrap"><pre><code>systemctl is-active atp-nat atp-media atp-tls atp-backup.timer
+systemctl status atp-tls --no-pager</code></pre></div>
+    <p>Логи (без <code>--verbose</code> они короткие и информативные):</p>
+    <div class="code-wrap"><pre><code>journalctl -u atp-tls -u atp-media -u atp-nat -n 100 --no-pager
+journalctl -u atp-tls -u atp-media -f
+journalctl -u atp-backup -n 20 --no-pager</code></pre></div>
+    <div class="note red"><b>Никогда не запускайте боевые atp-tls/atp-media с <code>--verbose</code>.</b> Пер-пакетные логи (<code>SendIp</code>/<code>l3 rx</code>) на 1 vCPU под нагрузкой переполняют journald и вызывают фризы на несколько секунд. Используйте <code>--verbose</code> только коротко для отладки.</div>
+    <p>Порты и сеть:</p>
+    <div class="code-wrap"><pre><code>ss -lntup | grep -E ':443|:8443'
+ufw status
+iptables -t nat -S | grep MASQUERADE
+sysctl net.ipv4.ip_forward</code></pre></div>
+    <p>Проверка decoy-сайта и агента:</p>
+    <div class="code-wrap"><pre><code>curl -sS https://status.example.com/ -o /dev/null -w 'decoy HTTP %{http_code}\n'
+sudo sh -c 'curl -sS --resolve status.example.com:8443:127.0.0.1 \
+  -H "Authorization: Bearer $(cat /etc/allotrope/agent.token)" \
+  https://status.example.com:8443/agent/info' | head -c 300; echo</code></pre></div>
+    <p>Проверка подписки (без вывода секретной ссылки в логи):</p>
+    <div class="code-wrap"><pre><code># ссылку возьмите в панели у пользователя
+curl -sS --max-time 8 'https://status.example.com/sub/...' | \
+  python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("ok"), d.get("status"), d.get("user",{}).get("name"), len(d.get("key") or ""))'</code></pre></div>
+    <p>Таймеры (сертификат и бэкапы):</p>
+    <div class="code-wrap"><pre><code>systemctl list-timers | grep -E 'certbot|atp-backup'</code></pre></div>
+    <p>Больше частых ошибок и решений — на странице <a href="troubleshooting.html">Помощь</a>.</p>
+
+    <h2 id="security">Безопасность</h2>
+    <h3>Базовая гигиена сервера</h3>
+    <ul>
+      <li><b>SSH:</b> смените root-пароль после первой настройки, лучше добавьте SSH-ключ и отключите вход по паролю (<code>PasswordAuthentication no</code> в <code>/etc/ssh/sshd_config</code>), по возможности ограничьте SSH по IP.</li>
+      <li><b>Firewall:</b> в cloud firewall открыты только нужные порты: 443/tcp, 443/udp, 80/tcp (для сертификата), для удалённого сервера — 8443/tcp только с IP центрального. Панель 8088 наружу не открывать никогда.</li>
+      <li><b>Обновления ОС:</b> <code>apt update &amp;&amp; apt upgrade</code> регулярно; включите <code>unattended-upgrades</code>, если хотите автоматические security-обновления.</li>
+      <li><b>Сертификат:</b> <code>certbot.timer</code> продлевает его автоматически, deploy-hook перезапускает <code>atp-tls</code>. Проверка: <code>certbot renew --dry-run</code>.</li>
+      <li><b>Логи и диск:</b> следите за свободным местом (<code>df -h</code>) и ротацией journald; бэкапы занимают место в <code>/var/backups/allotrope</code> (30 дней).</li>
+    </ul>
+    <h3>Секреты и доступы</h3>
+    <ul>
+      <li><b>Не пересылайте</b> <code>/etc/allotrope/key.txt</code>, <code>seed.env</code>, <code>panel.token</code>, <code>agent.token</code>. Клиентам нужны только ссылка подписки или ключ <code>ATP1-…</code>.</li>
+      <li><b>Ссылка подписки — секрет.</b> Кто её знает, получает актуальный ключ. При утечке нажмите «Перевыпустить» в панели: ключ и ссылка сменятся, старые перестанут работать.</li>
+      <li><b>Бэкапы содержат токены и БД.</b> Каталог <code>/var/backups/allotrope</code> должен быть доступен только root; копии вне сервера храните в шифрованном виде.</li>
+      <li><b>Компрометация сервера:</b> остановите службы, смените пароли/ключи, перевыпустите <code>panel.token</code> и <code>agent.token</code>. Если скомпрометирован seed (<code>key.txt</code>), удалите <code>/etc/allotrope/key.txt</code> и перезапустите установщик — сгенерируется новая идентичность, все старые ключи и подписки перестанут работать, их нужно раздать заново. При сомнениях переустановите VPS с нуля и восстановите только нужные данные.</li>
+      <li><b>Агент 8443:</b> доступ к нему даёт bearer-токен; без необходимости не публикуйте 8443 на весь интернет — ограничьте IP центрального сервера в cloud firewall.</li>
+    </ul>
+    <h3>Аккаунты пользователей</h3>
+    <ul>
+      <li>Выключение пользователя (<code>Выкл.</code>) сразу удаляет его сессии на всех серверах; <code>Кик</code> закрывает сессии без отключения аккаунта; <code>Устройства → Отключить</code> кикает одну сессию.</li>
+      <li>Лимит трафика общий на все серверы; срок действия и лимит устройств проверяются серверами при авторизации и во время сессии.</li>
+      <li>Для временного гостя создайте отдельного пользователя с лимитом и сроком, а не делитесь своим owner-ключом.</li>
+    </ul>
+
+    <h2 id="addons">Аддоны, API и проекты сообщества</h2>
+    <p>Allotrope — открытый проект с локальным HTTP API и CLI. Поверх него можно строить свои интеграции, панели, ботов и клиенты; официального маркетплейса аддонов пока нет, но направление открытое.</p>
+    <h3>Что уже доступно для автоматизации</h3>
+    <table>
+      <thead><tr><th>Интерфейс</th><th>Где</th><th>Что можно делать</th></tr></thead>
+      <tbody>
+        <tr><td><b>Panel API</b></td><td><code>http://127.0.0.1:8088/api/…</code>, bearer <code>panel.token</code>, доступ через SSH-туннель или локально на сервере</td><td><code>GET /api/state</code> — пользователи, серверы, usage, устройства, ссылки подписок; <code>POST /api/users</code>, <code>/api/users/:id/update|kick|reset-usage|rekey|devices/:lease/kick</code>; <code>POST/DELETE /api/servers…</code>; <code>POST /api/qr</code>.</td></tr>
+        <tr><td><b>Agent API</b></td><td><code>https://домен:8443/agent/…</code>, bearer <code>agent.token</code></td><td>Центральная панель использует его для синхронизации: <code>/agent/info</code>, <code>/agent/users/upsert|kick|reset-usage|delete</code>, <code>/agent/usage</code>, <code>/agent/leases/kick</code>. Можно писать свои контроллеры.</td></tr>
+        <tr><td><b>Subscription endpoint</b></td><td><code>GET https://домен/sub/&lt;токен&gt;</code></td><td>JSON с ключом, серверами, usage, лимитом, сроком и статусом. Подходит для собственных клиентов и интеграций.</td></tr>
+        <tr><td><b>CLI <code>atp</code></b></td><td>На сервере и в релизах</td><td><code>profile-key</code>, <code>profile-merge</code>, <code>panel-init</code>, <code>certgen</code>, <code>ping</code>, <code>echo</code>, <code>bench</code>, <code>socks</code>, <code>tun</code>, <code>helper</code>, <code>update</code>.</td></tr>
+      </tbody>
+    </table>
+    <div class="note yellow"><b>API внутренний и может меняться между версиями.</b> Не публикуйте 8088/8443 в интернет ради интеграций; запускайте ботов/скрипты на сервере или ходите через SSH-туннель. Токены не логируйте.</div>
+    <h3>Идеи для аддонов и проектов</h3>
+    <ul>
+      <li><b>Telegram-бот / уведомления:</b> напоминания об окончании срока/квоты, алерты «сервер offline», «agent version отличается», «закончилось место на диске», сводка расхода по пользователям через <code>/api/state</code>.</li>
+      <li><b>Дашборды и графики:</b> история usage/активных устройств по snapshot'ам <code>/api/state</code>, Prometheus-экспортер, простой status-page.</li>
+      <li><b>Автовыдача и личный кабинет:</b> бот или мини-портал, который создаёт пользователя через Panel API, выдаёт ссылку подписки/QR и умеет перевыпускать/сбрасывать трафик.</li>
+      <li><b>Бэкапы наружу:</b> rsync/restic копии <code>/var/backups/allotrope</code> в S3/другой сервер с шифрованием; проверка восстановления по расписанию.</li>
+      <li><b>Мониторинг и healthchecks:</b> проверки decoy-сайта, <code>/agent/info</code>, портов и сертификата; уведомления при падении сервера.</li>
+      <li><b>Новые клиенты и платформы:</b> Windows/Wintun, Linux GUI/трей, роутеры, iOS/Android-обёртки, собственные UI на протоколе и JSON подписки.</li>
+      <li><b>Кастомные панели:</b> своя админка/мобильный виджет поверх Panel API, если встроенной не хватает (например, графики и аудит действий).</li>
+      <li><b>Правила и роутинг:</b> собственные обёртки вокруг TUN, split-tunnel, интеграции с домашними сетями и DNS.</li>
+    </ul>
+    <p>Если делаете проект на базе Allotrope — делитесь в Issues/Discussions на <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>; в README и вики можно описать совместимость и ссылку. Клиенты и панели сторонних авторов приветствуются, если соблюдают формат <code>ATP1-…</code> и протокол ATP/1.</p>
+
+    <h2 id="roadmap">Что дальше</h2>
+    <ul>
+      <li><b>Windows-клиент</b> на Wintun: трей, сервис/helper, поддержка подписок и автообновления серверов.</li>
+      <li><b>Развитие панели:</b> графики расхода, аудит действий, больше управления устройствами/ключами, улучшение мобильного UX.</li>
+      <li><b>Релизная зрелость клиентов:</b> подписанные release-сборки APK, нотаризация macOS при возможности, авто-проверка обновлений приложений.</li>
+      <li><b>Безопасность и эксплуатация:</b> удобная ротация токенов агента/панели, опциональный mTLS для агентов, ещё больше диагностики и автоматизации бэкапов.</li>
+      <li><b>Сообщество:</b> аддоны, интеграции, сторонние клиенты и панели на открытых API и формате подписок.</li>
+    </ul>
+
+    <p style="margin-top:34px"><a class="btn btn-primary" href="troubleshooting.html">Если что-то не работает →</a> <a class="btn btn-ghost" href="server-panel.html">← Панель и мультисервер</a> <a class="btn btn-ghost" href="server.html">Все гайды сервера</a></p>
+  </article>
+</div>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>

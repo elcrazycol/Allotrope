@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Allotrope для macOS — скачать</title>
-<meta name="description" content="Скачать Allotrope для macOS: menu-bar клиент с переключателем, выбором сервера и автоматическим failover. Последняя версия с GitHub.">
+<meta name="description" content="Скачать Allotrope для macOS: menu-bar клиент с переключателем, выбором сервера, живыми подписками, расходом трафика и автоматическим failover. Последняя версия с GitHub.">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <link rel="stylesheet" href="wiki.css">
 </head>
@@ -14,7 +14,7 @@
     <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
     <nav class="nav">
       <a href="index.html">Главная</a>
-      <a href="server.html">Установка сервера</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>
@@ -29,7 +29,7 @@
       <div class="platform-copy">
         <div class="platform-tag">macOS · Menu bar</div>
         <h1>Allotrope<br>для <span class="grad">macOS</span></h1>
-        <p class="lead">Живёт в строке меню. Один клик — и весь трафик идёт через ваш сервер. Никаких лишних окон и фоновых процессов.</p>
+        <p class="lead">Живёт в строке меню. Один клик — и весь трафик идёт через ваш сервер. Живая подписка сама обновляет серверы, расход и срок действия; никаких лишних окон и фоновых процессов.</p>
         <div class="dl-row">
           <a class="dl-btn green" href="https://github.com/elcrazycol/Allotrope/releases/latest/download/Allotrope-macOS.zip">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 21h14"/></svg>
@@ -84,8 +84,8 @@
         <article class="minimal-item">
           <span class="num">04</span>
           <div>
-            <h3>TLS и Media</h3>
-            <p>Переключение между TLS/WebSocket и DTLS-SRTP в настройках. Keepalive, 0-RTT resume и автоматическое переподключение.</p>
+            <h3>Подписка и протоколы</h3>
+            <p>Автообновление 3/6/12 часов, кнопка «Обновить подписку», реальный расход/лимит/срок в поповере. TLS/WebSocket и DTLS-SRTP, keepalive и 0-RTT resume.</p>
           </div>
         </article>
       </div>
@@ -102,8 +102,8 @@
           <div class="code-wrap"><pre><code>xattr -dr com.apple.quarantine /Applications/Allotrope.app</code></pre></div>
         </div>
         <div class="step">
-          <h3>Вставьте ключ подписки</h3>
-          <p>В первом окне вставьте ключ <code>ATP1-…</code> или ссылку подписки <code>https://домен/sub/…</code>, выберите интервал обновления 3/6/12 часов и нажмите «Сохранить». Дальше приложение живёт в строке меню.</p>
+          <h3>Вставьте ссылку подписки или ключ</h3>
+          <p>В первом окне вставьте ссылку <code>https://домен/sub/…</code> из панели (или статический ключ <code>ATP1-…</code>), выберите интервал обновления 3/6/12 часов (по умолчанию 3 ч) и нажмите «Сохранить». Дальше приложение живёт в строке меню.</p>
         </div>
         <div class="step">
           <h3>Подключитесь</h3>
@@ -111,12 +111,14 @@
         </div>
       </div>
 
-      <div class="note green"><b>Сборка из исходников:</b> если нужен свой билд, склонируйте репозиторий и запустите <code>clients/macos/build.sh</code> — подробности в <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">README на GitHub</a>.</div>
+      <div class="note green"><b>В v0.10.0:</b> ссылка подписки и автообновление 3/6/12 ч, ручная кнопка «Обновить подписку» в поповере, реальный расход/лимит/срок в строке метаданных, имя Mac в списке устройств панели. QR-код macOS не сканирует — ссылку скопируйте из панели (в Android её можно отсканировать).</div>
+      <div class="note"><b>Сборка из исходников:</b> если нужен свой билд, склонируйте репозиторий и запустите <code>clients/macos/build.sh</code> — подробности в <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">README на GitHub</a>.</div>
 
       <div class="platform-footer-links">
         <a class="btn btn-ghost" href="clients.html">← Все клиенты</a>
         <a class="btn btn-ghost" href="android.html">Android-клиент →</a>
-        <a class="btn btn-ghost" href="server.html">Установка сервера →</a>
+        <a class="btn btn-ghost" href="server-panel.html">Панель и подписки →</a>
+        <a class="btn btn-ghost" href="server.html">Документация сервера →</a>
       </div>
     </div>
   </section>
@@ -128,7 +130,7 @@
     <div class="links">
       <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
-      <a href="server.html">Установка</a>
+      <a href="server.html">Сервер</a>
       <a href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>
