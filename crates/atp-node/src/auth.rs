@@ -141,6 +141,8 @@ pub trait Authenticator: Send + Sync {
     fn refresh(&self, lease_id: &str, bytes: u64) -> AuthDecision;
     /// Release a lease when the session/node ends.
     fn release(&self, lease_id: &str);
+    /// Attach a human-readable device name to a lease (optional extension).
+    fn set_device(&self, _lease_id: &str, _device: &str) {}
 }
 
 pub type SharedAuthenticator = Arc<dyn Authenticator>;

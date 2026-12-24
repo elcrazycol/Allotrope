@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use atp_profile::{AuthProfile, Profile, ServerProfile};
+use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -26,6 +27,23 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for c in cols {
+        if c? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CentralServer {
     pub id: i64,
@@ -37,6 +55,7 @@ pub struct CentralServer {
     pub online: bool,
     pub last_seen: Option<i64>,
     pub last_error: Option<String>,
+    pub agent_version: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -45,6 +64,18 @@ pub struct ServerUsageView {
     pub server_name: String,
     pub used_bytes: i64,
     pub active_leases: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CentralDeviceView {
+    pub lease_id: String,
+    pub server_id: i64,
+    pub server_name: String,
+    pub device: Option<String>,
+    pub ip: String,
+    pub carrier: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -59,7 +90,9 @@ pub struct CentralUserView {
     pub created_at: i64,
     pub active_leases: i64,
     pub full_key: Option<String>,
+    pub subscription_url: Option<String>,
     pub server_usage: Vec<ServerUsageView>,
+    pub devices: Vec<CentralDeviceView>,
 }
 
 struct StoredUser {
@@ -70,6 +103,7 @@ struct StoredUser {
     expires_at: Option<i64>,
     max_devices: i64,
     created_at: i64,
+    sub_token: String,
 }
 
 struct StoredServer {
@@ -82,13 +116,35 @@ struct StoredServer {
     profile: ServerProfile,
 }
 
+struct SyncLease {
+    lease_id: String,
+    device: Option<String>,
+    ip: String,
+    carrier: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+struct SyncUser {
+    central_id: String,
+    used_bytes: i64,
+    active_leases: i64,
+    leases: Vec<SyncLease>,
+}
+
 pub struct CentralStore {
     db: Mutex<Connection>,
     auth: Arc<AuthService>,
+    sub_base_url: String,
 }
 
 impl CentralStore {
-    pub fn new(db_path: &Path, auth: Arc<AuthService>, template: Profile) -> Result<Arc<Self>> {
+    pub fn new(
+        db_path: &Path,
+        auth: Arc<AuthService>,
+        template: Profile,
+        sub_base_url: Option<String>,
+    ) -> Result<Arc<Self>> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create directory for {}", db_path.display()))?;
@@ -106,7 +162,8 @@ impl CentralStore {
                quota_bytes INTEGER,
                expires_at INTEGER,
                max_devices INTEGER NOT NULL DEFAULT 3,
-               created_at INTEGER NOT NULL
+               created_at INTEGER NOT NULL,
+               sub_token TEXT
              );
              CREATE TABLE IF NOT EXISTS central_servers (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,6 +175,7 @@ impl CentralStore {
                profile_json TEXT NOT NULL,
                last_seen INTEGER,
                last_error TEXT,
+               agent_version TEXT,
                created_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS central_user_keys (
@@ -135,7 +193,45 @@ impl CentralStore {
                active_leases INTEGER NOT NULL DEFAULT 0,
                updated_at INTEGER,
                PRIMARY KEY (central_user_id, server_id)
+             );
+             CREATE TABLE IF NOT EXISTS central_leases (
+               server_id INTEGER NOT NULL,
+               lease_id TEXT NOT NULL,
+               central_user_id INTEGER NOT NULL,
+               device TEXT,
+               ip TEXT NOT NULL,
+               carrier TEXT NOT NULL,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY (server_id, lease_id)
              );",
+        )?;
+        if !has_column(&conn, "central_users", "sub_token")? {
+            conn.execute("ALTER TABLE central_users ADD COLUMN sub_token TEXT", [])?;
+        }
+        if !has_column(&conn, "central_servers", "agent_version")? {
+            conn.execute(
+                "ALTER TABLE central_servers ADD COLUMN agent_version TEXT",
+                [],
+            )?;
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM central_users WHERE sub_token IS NULL OR sub_token = ''",
+            )?;
+            let ids: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for id in ids {
+                conn.execute(
+                    "UPDATE central_users SET sub_token = ?1 WHERE id = ?2",
+                    params![random_hex(24), id],
+                )?;
+            }
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_central_users_sub_token ON central_users(sub_token) WHERE sub_token IS NOT NULL",
+            [],
         )?;
         let local_profile = sanitize_profile(
             template
@@ -160,9 +256,19 @@ impl CentralStore {
                 ],
             )?;
         }
+        let default_base = if local_profile.port == 443 {
+            format!("https://{}", local_profile.host)
+        } else {
+            format!("https://{}:{}", local_profile.host, local_profile.port)
+        };
+        let sub_base_url = sub_base_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(default_base);
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
             auth,
+            sub_base_url,
         }))
     }
 
@@ -207,7 +313,7 @@ impl CentralStore {
     fn users(&self) -> Result<Vec<StoredUser>> {
         let conn = self.lock_db();
         let mut stmt = conn.prepare(
-            "SELECT id, name, enabled, quota_bytes, expires_at, max_devices, created_at FROM central_users ORDER BY id",
+            "SELECT id, name, enabled, quota_bytes, expires_at, max_devices, created_at, sub_token FROM central_users ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(StoredUser {
@@ -218,6 +324,7 @@ impl CentralStore {
                 expires_at: r.get(4)?,
                 max_devices: r.get(5)?,
                 created_at: r.get(6)?,
+                sub_token: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
             })
         })?;
         let mut out = Vec::new();
@@ -326,14 +433,19 @@ impl CentralStore {
         let now = now_unix();
         let mut server_views = Vec::new();
         for s in &servers {
-            let (last_seen, last_error, profile): (Option<i64>, Option<String>, String) = conn
+            let (last_seen, last_error, agent_version, profile): (
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+                String,
+            ) = conn
                 .query_row(
-                    "SELECT last_seen, last_error, profile_json FROM central_servers WHERE id = ?1",
+                    "SELECT last_seen, last_error, agent_version, profile_json FROM central_servers WHERE id = ?1",
                     params![s.id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?
-                .unwrap_or((None, None, String::new()));
+                .unwrap_or((None, None, None, String::new()));
             let profile: ServerProfile =
                 serde_json::from_str(&profile).unwrap_or_else(|_| s.profile.clone());
             let online = if s.kind == "local" {
@@ -352,6 +464,7 @@ impl CentralStore {
                 online,
                 last_seen,
                 last_error,
+                agent_version,
             });
         }
         let mut user_views = Vec::new();
@@ -377,6 +490,34 @@ impl CentralStore {
                     active_leases: leases,
                 });
             }
+            let mut dstmt = conn.prepare(
+                "SELECT l.lease_id, l.server_id, COALESCE(s.name, 'server'), l.device, l.ip, l.carrier, l.created_at, l.updated_at
+                 FROM central_leases l LEFT JOIN central_servers s ON s.id = l.server_id
+                 WHERE l.central_user_id = ?1 ORDER BY l.updated_at DESC",
+            )?;
+            let devices: Vec<CentralDeviceView> = dstmt
+                .query_map(params![u.id], |r| {
+                    Ok(CentralDeviceView {
+                        lease_id: r.get(0)?,
+                        server_id: r.get(1)?,
+                        server_name: r.get(2)?,
+                        device: r.get(3)?,
+                        ip: r.get(4)?,
+                        carrier: r.get(5)?,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let subscription_url = if u.sub_token.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "{}/sub/{}",
+                    self.sub_base_url.trim_end_matches('/'),
+                    u.sub_token
+                ))
+            };
             user_views.push(CentralUserView {
                 id: u.id,
                 name: u.name.clone(),
@@ -388,7 +529,9 @@ impl CentralStore {
                 created_at: u.created_at,
                 active_leases: total_leases,
                 full_key: self.build_key_with_conn(&conn, u)?,
+                subscription_url,
                 server_usage,
+                devices,
             });
         }
         Ok(json!({
@@ -500,11 +643,12 @@ impl CentralStore {
         if max_devices < 1 {
             bail!("max_devices must be >= 1");
         }
+        let sub_token = random_hex(24);
         let user_id = {
             let conn = self.lock_db();
             conn.execute(
-                "INSERT INTO central_users(name, enabled, quota_bytes, expires_at, max_devices, created_at) VALUES (?1, 1, ?2, ?3, ?4, ?5)",
-                params![name, quota_bytes, expires_at, max_devices, now_unix()],
+                "INSERT INTO central_users(name, enabled, quota_bytes, expires_at, max_devices, created_at, sub_token) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)",
+                params![name, quota_bytes, expires_at, max_devices, now_unix(), sub_token],
             )?;
             conn.last_insert_rowid()
         };
@@ -580,6 +724,18 @@ impl CentralStore {
     }
 
     pub async fn rekey_user(&self, user_id: i64) -> Result<Value> {
+        let _ = self.user(user_id)?;
+        {
+            let conn = self.lock_db();
+            conn.execute(
+                "UPDATE central_users SET sub_token = ?1 WHERE id = ?2",
+                params![random_hex(24), user_id],
+            )?;
+            conn.execute(
+                "DELETE FROM central_leases WHERE central_user_id = ?1",
+                params![user_id],
+            )?;
+        }
         let user = self.user(user_id)?;
         let errors = self.sync_user_all_servers(&user, true, None).await;
         Ok(json!({"ok": true, "errors": errors}))
@@ -671,6 +827,10 @@ impl CentralStore {
             "DELETE FROM central_usage WHERE central_user_id = ?1",
             params![user_id],
         )?;
+        conn.execute(
+            "DELETE FROM central_leases WHERE central_user_id = ?1",
+            params![user_id],
+        )?;
         conn.execute("DELETE FROM central_users WHERE id = ?1", params![user_id])?;
         Ok(json!({"ok": true, "errors": errors}))
     }
@@ -711,8 +871,12 @@ impl CentralStore {
                 }
             }
             let conn = self.lock_db();
+            let agent_version = info
+                .get("version")
+                .and_then(Value::as_str)
+                .or_else(|| info.get("agent_version").and_then(Value::as_str));
             conn.execute(
-                "INSERT INTO central_servers(name, host, base_url, agent_token, kind, profile_json, last_seen, last_error, created_at) VALUES (?1, ?2, ?3, ?4, 'remote', ?5, ?6, NULL, ?7)",
+                "INSERT INTO central_servers(name, host, base_url, agent_token, kind, profile_json, last_seen, last_error, agent_version, created_at) VALUES (?1, ?2, ?3, ?4, 'remote', ?5, ?6, NULL, ?7, ?8)",
                 params![
                     name,
                     host,
@@ -720,6 +884,7 @@ impl CentralStore {
                     agent_token,
                     serde_json::to_string(&server)?,
                     now_unix(),
+                    agent_version,
                     now_unix()
                 ],
             )?;
@@ -779,10 +944,192 @@ impl CentralStore {
             params![server_id],
         )?;
         conn.execute(
+            "DELETE FROM central_leases WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        conn.execute(
             "DELETE FROM central_servers WHERE id = ?1",
             params![server_id],
         )?;
         Ok(json!({"ok": true}))
+    }
+
+    pub fn rename_server(&self, server_id: i64, name: &str) -> Result<Value> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("server name is empty");
+        }
+        let conn = self.lock_db();
+        let profile_json: Option<String> = conn
+            .query_row(
+                "SELECT profile_json FROM central_servers WHERE id = ?1",
+                params![server_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(profile_json) = profile_json else {
+            bail!("server not found");
+        };
+        let profile_json = match serde_json::from_str::<ServerProfile>(&profile_json) {
+            Ok(mut profile) => {
+                profile.name = name.to_string();
+                serde_json::to_string(&profile)?
+            }
+            Err(_) => profile_json,
+        };
+        conn.execute(
+            "UPDATE central_servers SET name = ?1, profile_json = ?2 WHERE id = ?3",
+            params![name, profile_json, server_id],
+        )?;
+        Ok(json!({"ok": true}))
+    }
+
+    pub async fn kick_device(&self, user_id: i64, lease_id: &str) -> Result<Value> {
+        let _ = self.user(user_id)?;
+        let lease_id = lease_id.trim();
+        if lease_id.is_empty() {
+            bail!("lease id is empty");
+        }
+        let server_id: Option<i64> = {
+            let conn = self.lock_db();
+            conn.query_row(
+                "SELECT server_id FROM central_leases WHERE central_user_id = ?1 AND lease_id = ?2",
+                params![user_id, lease_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let Some(server_id) = server_id else {
+            bail!("device not found");
+        };
+        let servers = self.servers()?;
+        let Some(server) = servers.iter().find(|s| s.id == server_id) else {
+            bail!("server not found");
+        };
+        let mut errors = Vec::new();
+        if server.kind == "local" {
+            if let Err(e) = self.auth.kick_lease_any(lease_id) {
+                errors.push(format!("{}: {e:#}", server.name));
+            }
+        } else {
+            let body = json!({"lease_id": lease_id});
+            if let Err(e) = agent_request(
+                server.base_url.as_deref().unwrap_or(""),
+                "POST",
+                "/agent/leases/kick",
+                server.agent_token.as_deref().unwrap_or(""),
+                Some(&body),
+            )
+            .await
+            {
+                errors.push(format!("{}: {e:#}", server.name));
+            }
+        }
+        let conn = self.lock_db();
+        let _ = conn.execute(
+            "DELETE FROM central_leases WHERE central_user_id = ?1 AND lease_id = ?2",
+            params![user_id, lease_id],
+        );
+        Ok(json!({"ok": true, "errors": errors}))
+    }
+
+    /// Build the live subscription payload for a secret subscription token.
+    pub fn subscription_payload(&self, token: &str) -> Result<Option<Value>> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let user_id: Option<i64> = {
+            let conn = self.lock_db();
+            conn.query_row(
+                "SELECT id FROM central_users WHERE sub_token = ?1",
+                params![token],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let Some(user_id) = user_id else {
+            return Ok(None);
+        };
+        let user = self.user(user_id)?;
+        let servers = self.servers()?;
+        let now = now_unix();
+        let (used_total, leases_total): (i64, i64) = {
+            let conn = self.lock_db();
+            conn.query_row(
+                "SELECT COALESCE(SUM(used_bytes), 0), COALESCE(SUM(active_leases), 0) FROM central_usage WHERE central_user_id = ?1",
+                params![user.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
+        let key = {
+            let conn = self.lock_db();
+            self.build_key_with_conn(&conn, &user)?
+        };
+        let mut server_views = Vec::new();
+        {
+            let conn = self.lock_db();
+            for s in &servers {
+                let (last_seen, last_error): (Option<i64>, Option<String>) = conn
+                    .query_row(
+                        "SELECT last_seen, last_error FROM central_servers WHERE id = ?1",
+                        params![s.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .unwrap_or((None, None));
+                let online = if s.kind == "local" {
+                    true
+                } else {
+                    last_error.is_none()
+                        && last_seen
+                            .is_some_and(|t| now - t <= (SYNC_INTERVAL_SECS as i64 * 3 + 15))
+                };
+                let (used, leases): (i64, i64) = conn
+                    .query_row(
+                        "SELECT used_bytes, active_leases FROM central_usage WHERE central_user_id = ?1 AND server_id = ?2",
+                        params![user.id, s.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .unwrap_or((0, 0));
+                server_views.push(json!({
+                    "name": s.name,
+                    "host": s.host,
+                    "online": online,
+                    "used_bytes": used,
+                    "active_leases": leases,
+                }));
+            }
+        }
+        let status = if !user.enabled {
+            "disabled"
+        } else if user.expires_at.is_some_and(|e| e > 0 && e <= now) {
+            "expired"
+        } else if user.quota_bytes.is_some_and(|q| q >= 0 && used_total >= q) {
+            "quota_exceeded"
+        } else if key.is_none() {
+            "unavailable"
+        } else {
+            "active"
+        };
+        Ok(Some(json!({
+            "ok": true,
+            "v": 1,
+            "issued_at": now,
+            "key": key,
+            "status": status,
+            "user": {
+                "name": user.name,
+                "enabled": user.enabled,
+                "quota_bytes": user.quota_bytes,
+                "used_bytes": used_total,
+                "expires_at": user.expires_at,
+                "max_devices": user.max_devices,
+                "active_leases": leases_total,
+            },
+            "servers": server_views,
+        })))
     }
 
     /// One synchronous pass: poll usage from every server and adjust effective
@@ -795,8 +1142,38 @@ impl CentralStore {
         };
         let now = now_unix();
         for server in &servers {
-            let result: Result<Vec<(String, i64, i64)>> = if server.kind == "local" {
-                self.auth.external_usage().map_err(|e| anyhow!("{e:#}"))
+            let result: Result<Vec<SyncUser>> = if server.kind == "local" {
+                let usage = self.auth.external_usage().map_err(|e| anyhow!("{e:#}"));
+                let leases = self.auth.external_leases().map_err(|e| anyhow!("{e:#}"));
+                match (usage, leases) {
+                    (Ok(usage), Ok(leases)) => {
+                        let mut by_user: std::collections::HashMap<String, Vec<SyncLease>> =
+                            std::collections::HashMap::new();
+                        for (cid, lease) in leases {
+                            by_user.entry(cid).or_default().push(SyncLease {
+                                lease_id: lease.lease_id,
+                                device: lease.device,
+                                ip: lease.ip,
+                                carrier: lease.carrier,
+                                created_at: lease.created_at,
+                                updated_at: lease.updated_at,
+                            });
+                        }
+                        Ok(usage
+                            .into_iter()
+                            .map(|(cid, used, active)| {
+                                let leases = by_user.remove(&cid).unwrap_or_default();
+                                SyncUser {
+                                    central_id: cid,
+                                    used_bytes: used,
+                                    active_leases: active,
+                                    leases,
+                                }
+                            })
+                            .collect())
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             } else {
                 let response = agent_request(
                     server.base_url.as_deref().unwrap_or(""),
@@ -816,15 +1193,56 @@ impl CentralStore {
                                     .and_then(Value::as_str)
                                     .unwrap_or_default()
                                     .to_string();
+                                if cid.is_empty() {
+                                    continue;
+                                }
                                 let used =
                                     item.get("used_bytes").and_then(Value::as_i64).unwrap_or(0);
-                                let leases = item
+                                let active = item
                                     .get("active_leases")
                                     .and_then(Value::as_i64)
                                     .unwrap_or(0);
-                                if !cid.is_empty() {
-                                    out.push((cid, used, leases));
+                                let mut leases = Vec::new();
+                                if let Some(arr) = item.get("leases").and_then(Value::as_array) {
+                                    for lease in arr {
+                                        let Some(lease_id) =
+                                            lease.get("lease_id").and_then(Value::as_str)
+                                        else {
+                                            continue;
+                                        };
+                                        leases.push(SyncLease {
+                                            lease_id: lease_id.to_string(),
+                                            device: lease
+                                                .get("device")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string),
+                                            ip: lease
+                                                .get("ip")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_string(),
+                                            carrier: lease
+                                                .get("carrier")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_string(),
+                                            created_at: lease
+                                                .get("created_at")
+                                                .and_then(Value::as_i64)
+                                                .unwrap_or(0),
+                                            updated_at: lease
+                                                .get("updated_at")
+                                                .and_then(Value::as_i64)
+                                                .unwrap_or(0),
+                                        });
+                                    }
                                 }
+                                out.push(SyncUser {
+                                    central_id: cid,
+                                    used_bytes: used,
+                                    active_leases: active,
+                                    leases,
+                                });
                             }
                         }
                         Ok(out)
@@ -835,18 +1253,39 @@ impl CentralStore {
             match result {
                 Ok(items) => {
                     let conn = self.lock_db();
-                    // Reset snapshot for this server so deleted agent users drop out.
+                    // Reset snapshots for this server so deleted agent users/leases drop out.
                     let _ = conn.execute(
                         "UPDATE central_usage SET used_bytes = 0, active_leases = 0, updated_at = ?1 WHERE server_id = ?2",
                         params![now, server.id],
                     );
-                    for (external_id, used, leases) in items {
-                        if let Ok(uid) = external_id.parse::<i64>() {
+                    let _ = conn.execute(
+                        "DELETE FROM central_leases WHERE server_id = ?1",
+                        params![server.id],
+                    );
+                    for item in items {
+                        let Ok(uid) = item.central_id.parse::<i64>() else {
+                            continue;
+                        };
+                        let _ = conn.execute(
+                            "INSERT INTO central_usage(central_user_id, server_id, used_bytes, active_leases, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(central_user_id, server_id) DO UPDATE SET used_bytes = excluded.used_bytes, active_leases = excluded.active_leases, updated_at = excluded.updated_at",
+                            params![uid, server.id, item.used_bytes, item.active_leases, now],
+                        );
+                        for lease in item.leases {
                             let _ = conn.execute(
-                                "INSERT INTO central_usage(central_user_id, server_id, used_bytes, active_leases, updated_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)
-                                 ON CONFLICT(central_user_id, server_id) DO UPDATE SET used_bytes = excluded.used_bytes, active_leases = excluded.active_leases, updated_at = excluded.updated_at",
-                                params![uid, server.id, used, leases, now],
+                                "INSERT OR REPLACE INTO central_leases(server_id, lease_id, central_user_id, device, ip, carrier, created_at, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                params![
+                                    server.id,
+                                    lease.lease_id,
+                                    uid,
+                                    lease.device,
+                                    lease.ip,
+                                    lease.carrier,
+                                    lease.created_at,
+                                    lease.updated_at
+                                ],
                             );
                         }
                     }

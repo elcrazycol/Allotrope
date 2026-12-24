@@ -11,6 +11,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -29,6 +30,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -40,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 
 public class MainActivity extends Activity {
     private static final int REQ_VPN = 1001;
@@ -50,6 +53,18 @@ public class MainActivity extends Activity {
     private static final String PREF_SHOW_USER = "show_user";
     private static final String PREF_SHOW_QUOTA = "show_quota";
     private static final String PREF_SHOW_EXPIRES = "show_expires";
+    private static final String PREF_SUB_URL = "sub_url";
+    private static final String PREF_SUB_USER = "sub_user";
+    private static final String PREF_SUB_QUOTA = "sub_quota";
+    private static final String PREF_SUB_USED = "sub_used";
+    private static final String PREF_SUB_EXPIRES = "sub_expires";
+    private static final String PREF_SUB_ACTIVE = "sub_active_leases";
+    private static final String PREF_SUB_MAX_DEVICES = "sub_max_devices";
+    private static final String PREF_SUB_STATUS = "sub_status";
+    private static final String PREF_SUB_ERROR = "sub_error";
+    private static final String PREF_SUB_LAST = "sub_last_refresh";
+    private static final String PREF_SUB_INTERVAL = "sub_interval_hours";
+    private static final String PREF_DEVICE_ID = "device_id";
 
     private static final int COLOR_BG = 0xFF0B0F14;
     private static final int COLOR_TEXT = 0xFFF2F5F9;
@@ -65,6 +80,8 @@ public class MainActivity extends Activity {
 
     private static final String[] PROTOCOL_LABELS = {"Авто", "TLS", "Media"};
     private static final String[] PROTOCOL_VALUES = {"", "tls", "media"};
+    private static final String[] SUB_INTERVAL_LABELS = {"3 ч", "6 ч", "12 ч"};
+    private static final int[] SUB_INTERVAL_VALUES = {3, 6, 12};
 
     private SharedPreferences prefs;
     private Handler handler;
@@ -85,8 +102,12 @@ public class MainActivity extends Activity {
 
     private EditText keyInput;
     private final TextView[] protocolViews = new TextView[3];
+    private final TextView[] subIntervalViews = new TextView[3];
     private TextView setupError;
     private TextView cancelButton;
+    private TextView saveButtonView;
+    private TextView subStatusView;
+    private int subIntervalHours = 3;
 
     private String carrierChoice = "";
     private boolean editingSetup = false;
@@ -96,9 +117,14 @@ public class MainActivity extends Activity {
     private String subscriptionName = "";
     private String metaUser = "";
     private long metaQuotaBytes = -1;
+    private long metaUsedBytes = -1;
     private long metaExpiresAt = -1;
     private int metaMaxDevices = 0;
+    private String subscriptionUrl = "";
+    private boolean subRefreshing = false;
+    private long lastSubAttemptMs = 0;
     private Dialog serverDialog;
+    private TextView refreshSubButton;
     private TextView pingAllButton;
     private final List<ServerRow> serverRowsList = new ArrayList<>();
     private final Map<String, PingInfo> serverPings = new HashMap<>();
@@ -113,6 +139,8 @@ public class MainActivity extends Activity {
     private static final class ServerRow {
         String value;
         boolean isAuto;
+        boolean selected;
+        boolean selectionInitialized;
         LinearLayout root;
         TextView name;
         TextView ping;
@@ -123,6 +151,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             updateUi();
+            maybeAutoRefreshSubscription();
             handler.postDelayed(this, 200);
         }
     };
@@ -132,6 +161,17 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("atp", MODE_PRIVATE);
         handler = new Handler(Looper.getMainLooper());
+        subscriptionUrl = prefs.getString(PREF_SUB_URL, "");
+        subIntervalHours = normalizeSubInterval(prefs.getInt(PREF_SUB_INTERVAL, 3));
+        String deviceName = prefs.getString(PREF_DEVICE_ID, "");
+        if (deviceName == null || deviceName.trim().isEmpty()) {
+            String model = Build.MODEL == null || Build.MODEL.trim().isEmpty()
+                    ? "Android" : Build.MODEL.trim();
+            deviceName = "Android · " + model + " · "
+                    + String.format(Locale.US, "%04x", new Random().nextInt(0x10000));
+            prefs.edit().putString(PREF_DEVICE_ID, deviceName).apply();
+        }
+        AtpNative.setDeviceName(deviceName);
 
         getWindow().setStatusBarColor(COLOR_BG);
         getWindow().setNavigationBarColor(COLOR_BG);
@@ -310,7 +350,7 @@ public class MainActivity extends Activity {
         column.setPadding(0, dp(30), 0, dp(16));
 
         TextView keyLabel = new TextView(this);
-        keyLabel.setText("Ключ подписки");
+        keyLabel.setText("Ключ или ссылка подписки");
         keyLabel.setTextColor(COLOR_SECONDARY);
         keyLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         keyLabel.setTypeface(medium());
@@ -326,7 +366,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(54), 10));
 
         keyInput = new EditText(this);
-        keyInput.setHint("ATP1-…");
+        keyInput.setHint("ATP1-… или https://…/sub/…");
         keyInput.setHintTextColor(0xFF4B5567);
         keyInput.setTextColor(COLOR_TEXT);
         keyInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -406,6 +446,47 @@ public class MainActivity extends Activity {
             protocolViews[i] = option;
         }
 
+        TextView subLabel = new TextView(this);
+        subLabel.setText("Обновление подписки");
+        subLabel.setTextColor(COLOR_SECONDARY);
+        subLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        subLabel.setTypeface(medium());
+        column.addView(subLabel, lp(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 24));
+
+        LinearLayout subRow = new LinearLayout(this);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        subRow.setBackground(rounded(COLOR_FIELD_BG, 14, COLOR_FIELD_STROKE));
+        subRow.setPadding(dp(4), dp(4), dp(4), dp(4));
+        column.addView(subRow, lp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 8));
+
+        for (int i = 0; i < SUB_INTERVAL_LABELS.length; i++) {
+            final int hours = SUB_INTERVAL_VALUES[i];
+            TextView option = new TextView(this);
+            option.setText(SUB_INTERVAL_LABELS[i]);
+            option.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            option.setGravity(Gravity.CENTER);
+            option.setPadding(0, dp(10), 0, dp(10));
+            option.setClickable(true);
+            option.setFocusable(true);
+            option.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                selectSubInterval(hours);
+            });
+            LinearLayout.LayoutParams optionParams = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            subRow.addView(option, optionParams);
+            subIntervalViews[i] = option;
+        }
+
+        subStatusView = new TextView(this);
+        subStatusView.setTextColor(0xFF5C687A);
+        subStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        subStatusView.setPadding(dp(2), dp(8), dp(2), 0);
+        column.addView(subStatusView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         customizationSection = new LinearLayout(this);
         customizationSection.setOrientation(LinearLayout.VERTICAL);
         customizationSection.setVisibility(View.GONE);
@@ -458,6 +539,7 @@ public class MainActivity extends Activity {
         bottomRow.addView(cancelButton, cancelParams);
 
         TextView saveButton = new TextView(this);
+        saveButtonView = saveButton;
         saveButton.setText("Сохранить");
         saveButton.setTextColor(0xFFFFFFFF);
         saveButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
@@ -491,6 +573,75 @@ public class MainActivity extends Activity {
                 option.setBackground(null);
             }
         }
+    }
+
+    private int normalizeSubInterval(int hours) {
+        if (hours == 6) {
+            return 6;
+        }
+        if (hours == 12) {
+            return 12;
+        }
+        return 3;
+    }
+
+    private void selectSubInterval(int hours) {
+        subIntervalHours = normalizeSubInterval(hours);
+        prefs.edit().putInt(PREF_SUB_INTERVAL, subIntervalHours).apply();
+        for (int i = 0; i < subIntervalViews.length; i++) {
+            TextView option = subIntervalViews[i];
+            boolean selected = SUB_INTERVAL_VALUES[i] == subIntervalHours;
+            option.setTextColor(selected ? COLOR_TEXT : COLOR_SECONDARY);
+            option.setTypeface(selected ? medium() : regular());
+            if (selected) {
+                option.setBackground(rounded(COLOR_SEGMENT_SELECTED, 10));
+            } else {
+                option.setBackground(null);
+            }
+        }
+    }
+
+    private String formatDateTime(long millis) {
+        return new SimpleDateFormat("dd.MM HH:mm", Locale.US).format(new Date(millis));
+    }
+
+    private String subStatusLabel(String status) {
+        if ("disabled".equals(status)) {
+            return "выключена";
+        }
+        if ("expired".equals(status)) {
+            return "истекла";
+        }
+        if ("quota_exceeded".equals(status)) {
+            return "лимит исчерпан";
+        }
+        if ("unavailable".equals(status)) {
+            return "нет серверов";
+        }
+        return status == null ? "" : status;
+    }
+
+    private void updateSubStatusView() {
+        if (subStatusView == null) {
+            return;
+        }
+        if (subscriptionUrl.isEmpty()) {
+            subStatusView.setText("Вставь ссылку подписки, чтобы ключ, трафик и срок обновлялись автоматически.");
+            return;
+        }
+        long last = prefs.getLong(PREF_SUB_LAST, 0);
+        StringBuilder text = new StringBuilder(last > 0
+                ? "Обновлено: " + formatDateTime(last * 1000L)
+                : "Ещё не обновлялось");
+        String status = prefs.getString(PREF_SUB_STATUS, "");
+        if (!status.isEmpty() && !"active".equals(status)) {
+            text.append(" · ").append(subStatusLabel(status));
+        }
+        String error = prefs.getString(PREF_SUB_ERROR, "");
+        if (!error.isEmpty()) {
+            text.append(" · ошибка: ").append(error);
+        }
+        subStatusView.setText(text.toString());
     }
 
     private MiniSwitch addCustomRow(LinearLayout parent, String title, String prefKey) {
@@ -554,7 +705,15 @@ public class MainActivity extends Activity {
             parts.add(metaUser);
         }
         if (prefs.getBoolean(PREF_SHOW_QUOTA, false)) {
-            parts.add(metaQuotaBytes >= 0 ? "лимит " + formatBytes(metaQuotaBytes) : "без лимита");
+            if (metaUsedBytes >= 0) {
+                if (metaQuotaBytes >= 0) {
+                    parts.add(formatBytes(metaUsedBytes) + " / " + formatBytes(metaQuotaBytes));
+                } else {
+                    parts.add(formatBytes(metaUsedBytes));
+                }
+            } else {
+                parts.add(metaQuotaBytes >= 0 ? "лимит " + formatBytes(metaQuotaBytes) : "без лимита");
+            }
         }
         if (prefs.getBoolean(PREF_SHOW_EXPIRES, false)) {
             if (metaExpiresAt > 0) {
@@ -621,8 +780,10 @@ public class MainActivity extends Activity {
     private void loadCatalog() {
         serverNames = new String[0];
         subscriptionName = "";
+        metaUsedBytes = -1;
         String key = storedKey();
         if (key.isEmpty()) {
+            refreshInfoView();
             return;
         }
         try {
@@ -636,6 +797,13 @@ public class MainActivity extends Activity {
             metaQuotaBytes = result.isNull("quota_bytes") ? -1 : result.optLong("quota_bytes", -1);
             metaExpiresAt = result.isNull("expires_at") ? -1 : result.optLong("expires_at", -1);
             metaMaxDevices = result.isNull("max_devices") ? 0 : result.optInt("max_devices", 0);
+            if (!subscriptionUrl.isEmpty()) {
+                metaUser = prefs.getString(PREF_SUB_USER, metaUser);
+                metaQuotaBytes = prefs.getLong(PREF_SUB_QUOTA, metaQuotaBytes);
+                metaUsedBytes = prefs.getLong(PREF_SUB_USED, -1);
+                metaExpiresAt = prefs.getLong(PREF_SUB_EXPIRES, metaExpiresAt);
+                metaMaxDevices = prefs.getInt(PREF_SUB_MAX_DEVICES, metaMaxDevices);
+            }
             refreshInfoView();
             JSONArray array = result.optJSONArray("servers");
             if (array != null) {
@@ -700,10 +868,12 @@ public class MainActivity extends Activity {
         if (customizationSection != null) {
             customizationSection.setVisibility(editing ? View.VISIBLE : View.GONE);
         }
-        String key = storedKey();
-        keyInput.setText(key);
+        String input = subscriptionUrl.isEmpty() ? storedKey() : subscriptionUrl;
+        keyInput.setText(input);
         keyInput.setSelection(0);
         selectProtocol(storedCarrier());
+        selectSubInterval(subIntervalHours);
+        updateSubStatusView();
     }
 
     private void showMain() {
@@ -722,10 +892,45 @@ public class MainActivity extends Activity {
         setupError.setVisibility(View.VISIBLE);
     }
 
+    private boolean isSubscriptionUrl(String value) {
+        String v = value == null ? "" : value.trim().toLowerCase(Locale.US);
+        return v.startsWith("https://") || v.startsWith("http://");
+    }
+
+    private void setSaveBusy(boolean busy) {
+        if (saveButtonView == null) {
+            return;
+        }
+        saveButtonView.setText(busy ? "Обновляю…" : "Сохранить");
+        saveButtonView.setAlpha(busy ? 0.6f : 1f);
+        saveButtonView.setEnabled(!busy);
+    }
+
+    private void clearSubscriptionMeta(android.content.SharedPreferences.Editor editor) {
+        editor.remove(PREF_SUB_URL)
+                .remove(PREF_SUB_USER)
+                .remove(PREF_SUB_QUOTA)
+                .remove(PREF_SUB_USED)
+                .remove(PREF_SUB_EXPIRES)
+                .remove(PREF_SUB_ACTIVE)
+                .remove(PREF_SUB_MAX_DEVICES)
+                .remove(PREF_SUB_STATUS)
+                .remove(PREF_SUB_ERROR)
+                .remove(PREF_SUB_LAST);
+    }
+
     private void saveSetup() {
         String key = keyInput.getText().toString().trim();
         if (key.isEmpty()) {
-            showSetupError("Вставьте ключ подписки");
+            showSetupError("Вставьте ключ или ссылку подписки");
+            return;
+        }
+        if (isSubscriptionUrl(key)) {
+            saveSubscriptionSetup(key);
+            return;
+        }
+        if (!key.startsWith("ATP1-")) {
+            showSetupError("Нужен ключ ATP1-… или ссылка подписки https://…/sub/…");
             return;
         }
         try {
@@ -739,16 +944,158 @@ public class MainActivity extends Activity {
             showSetupError("Не удалось проверить ключ: " + e.getMessage());
             return;
         }
-        prefs.edit()
-                .putString("key", key)
-                .putString("carrier", carrierChoice)
-                .apply();
+        subscriptionUrl = "";
+        android.content.SharedPreferences.Editor editor = prefs.edit();
+        editor.putString("key", key).putString("carrier", carrierChoice);
+        clearSubscriptionMeta(editor);
+        editor.apply();
         loadCatalog();
         if (VpnState.isActive()) {
             sendStopIntent();
         }
         VpnState.set("disconnected", -1, -1, "");
         showMain();
+    }
+
+    private void saveSubscriptionSetup(final String url) {
+        if (subRefreshing) {
+            return;
+        }
+        subRefreshing = true;
+        lastSubAttemptMs = System.currentTimeMillis();
+        setSaveBusy(true);
+        setupError.setVisibility(View.GONE);
+        new Thread(() -> {
+            final String response = AtpNative.fetchSubscription(url);
+            runOnUiThread(() -> {
+                subRefreshing = false;
+                setSaveBusy(false);
+                try {
+                    JSONObject obj = new JSONObject(response);
+                    if (!obj.optBoolean("ok", false)) {
+                        String error = obj.optString("error", "не удалось получить подписку");
+                        prefs.edit().putString(PREF_SUB_ERROR, error).apply();
+                        showSetupError("Не удалось получить подписку: " + error);
+                        return;
+                    }
+                    String key = obj.optString("key", "");
+                    if (key.isEmpty() || !key.startsWith("ATP1-")) {
+                        showSetupError("Сервер подписки не вернул ключ");
+                        return;
+                    }
+                    subscriptionUrl = url;
+                    storeSubscriptionResult(url, obj);
+                    loadCatalog();
+                    if (VpnState.isActive()) {
+                        sendStopIntent();
+                    }
+                    VpnState.set("disconnected", -1, -1, "");
+                    showMain();
+                    maybeAutoRefreshSubscription();
+                } catch (Exception e) {
+                    showSetupError("Не удалось разобрать ответ подписки: " + e.getMessage());
+                }
+            });
+        }, "atp-sub-save").start();
+    }
+
+    private void storeSubscriptionResult(String url, JSONObject obj) {
+        String key = obj.optString("key", "");
+        JSONObject user = obj.optJSONObject("user");
+        if (user == null) {
+            user = new JSONObject();
+        }
+        long quota = user.isNull("quota_bytes") ? -1 : user.optLong("quota_bytes", -1);
+        long used = user.optLong("used_bytes", 0);
+        long expires = user.isNull("expires_at") ? -1 : user.optLong("expires_at", -1);
+        int active = user.optInt("active_leases", 0);
+        int maxDevices = user.optInt("max_devices", 0);
+        String status = obj.optString("status", "active");
+        prefs.edit()
+                .putString("key", key)
+                .putString("carrier", carrierChoice)
+                .putString(PREF_SUB_URL, url)
+                .putString(PREF_SUB_USER, user.optString("name", ""))
+                .putLong(PREF_SUB_QUOTA, quota)
+                .putLong(PREF_SUB_USED, used)
+                .putLong(PREF_SUB_EXPIRES, expires)
+                .putInt(PREF_SUB_ACTIVE, active)
+                .putInt(PREF_SUB_MAX_DEVICES, maxDevices)
+                .putString(PREF_SUB_STATUS, status)
+                .putString(PREF_SUB_ERROR, "")
+                .putLong(PREF_SUB_LAST, System.currentTimeMillis() / 1000L)
+                .apply();
+        metaUser = user.optString("name", "");
+        metaQuotaBytes = quota;
+        metaUsedBytes = used;
+        metaExpiresAt = expires;
+        metaMaxDevices = maxDevices;
+    }
+
+    private void refreshSubscription(final boolean manual) {
+        if (subscriptionUrl.isEmpty() || subRefreshing) {
+            return;
+        }
+        final String url = subscriptionUrl;
+        subRefreshing = true;
+        lastSubAttemptMs = System.currentTimeMillis();
+        updateServerDialog();
+        updateSubStatusView();
+        new Thread(() -> {
+            final String response = AtpNative.fetchSubscription(url);
+            runOnUiThread(() -> {
+                subRefreshing = false;
+                try {
+                    JSONObject obj = new JSONObject(response);
+                    if (obj.optBoolean("ok", false) && !obj.optString("key", "").isEmpty()) {
+                        storeSubscriptionResult(url, obj);
+                        loadCatalog();
+                        updateSubStatusView();
+                        if (serverDialog != null && serverDialog.isShowing()) {
+                            showServerDialog();
+                        }
+                        if (manual) {
+                            String status = obj.optString("status", "active");
+                            Toast.makeText(MainActivity.this,
+                                    "active".equals(status) ? "Подписка обновлена"
+                                            : "Подписка: " + subStatusLabel(status),
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    } else {
+                        String error = obj.optString("error", "не удалось обновить подписку");
+                        prefs.edit().putString(PREF_SUB_ERROR, error).apply();
+                        updateSubStatusView();
+                        updateServerDialog();
+                        if (manual) {
+                            Toast.makeText(MainActivity.this,
+                                    "Не удалось обновить: " + error, Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                } catch (Exception e) {
+                    subRefreshing = false;
+                    updateServerDialog();
+                    if (manual) {
+                        Toast.makeText(MainActivity.this,
+                                "Не удалось обновить подписку", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }, "atp-sub-refresh").start();
+    }
+
+    private void maybeAutoRefreshSubscription() {
+        if (subscriptionUrl.isEmpty() || subRefreshing) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (lastSubAttemptMs > 0 && now - lastSubAttemptMs < 60_000L) {
+            return;
+        }
+        long last = prefs.getLong(PREF_SUB_LAST, 0) * 1000L;
+        long interval = subIntervalHours * 3600_000L;
+        if (last == 0 || now - last >= interval) {
+            refreshSubscription(false);
+        }
     }
 
     private void beginConnect() {
@@ -846,6 +1193,23 @@ public class MainActivity extends Activity {
         header.addView(title, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+        refreshSubButton = new TextView(this);
+        refreshSubButton.setText("Обновить");
+        refreshSubButton.setTextColor(COLOR_ACCENT);
+        refreshSubButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        refreshSubButton.setTypeface(medium());
+        refreshSubButton.setPadding(dp(6), dp(8), dp(6), dp(8));
+        refreshSubButton.setBackgroundResource(rippleBackground());
+        refreshSubButton.setClickable(true);
+        refreshSubButton.setFocusable(true);
+        refreshSubButton.setVisibility(subscriptionUrl.isEmpty() ? View.GONE : View.VISIBLE);
+        refreshSubButton.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            refreshSubscription(true);
+        });
+        header.addView(refreshSubButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         pingAllButton = new TextView(this);
         pingAllButton.setText("Пропинговать все");
         pingAllButton.setTextColor(COLOR_ACCENT);
@@ -903,6 +1267,7 @@ public class MainActivity extends Activity {
             if (serverDialog == dialog) {
                 serverDialog = null;
                 pingAllButton = null;
+                refreshSubButton = null;
                 serverRowsList.clear();
             }
         });
@@ -1010,18 +1375,26 @@ public class MainActivity extends Activity {
         String selection = storedServer();
         for (ServerRow row : serverRowsList) {
             boolean selected = row.isAuto ? isAutoSelection(selection) : row.value.equals(selection);
-            row.name.setTextColor(selected ? COLOR_TEXT : COLOR_TEXT_SOFT);
-            row.name.setTypeface(selected ? medium() : regular());
-            row.check.setText(selected ? "✓" : "");
-            if (selected) {
-                row.root.setBackground(rounded(COLOR_ROW_SELECTED, 12));
-            } else {
-                row.root.setBackground(null);
+            if (!row.selectionInitialized || row.selected != selected) {
+                row.selectionInitialized = true;
+                row.selected = selected;
+                row.name.setTextColor(selected ? COLOR_TEXT : COLOR_TEXT_SOFT);
+                row.name.setTypeface(selected ? medium() : regular());
+                setTextIfChanged(row.check, selected ? "✓" : "");
+                if (selected) {
+                    row.root.setBackground(rounded(COLOR_ROW_SELECTED, 12));
+                } else {
+                    row.root.setBackground(null);
+                }
             }
             if (row.isAuto) {
-                row.ping.setVisibility(View.GONE);
+                if (row.ping.getVisibility() != View.GONE) {
+                    row.ping.setVisibility(View.GONE);
+                }
             } else {
-                row.ping.setVisibility(View.VISIBLE);
+                if (row.ping.getVisibility() != View.VISIBLE) {
+                    row.ping.setVisibility(View.VISIBLE);
+                }
                 PingInfo info = pings.get(row.value);
                 String text;
                 if (info == null || !info.done) {
@@ -1031,13 +1404,36 @@ public class MainActivity extends Activity {
                 } else {
                     text = "—";
                 }
-                row.ping.setText(text);
+                setTextIfChanged(row.ping, text);
             }
         }
         if (pingAllButton != null) {
-            pingAllButton.setText(pending ? "Пинг…" : "Пропинговать все");
-            pingAllButton.setEnabled(!pending);
-            pingAllButton.setAlpha(pending ? 0.55f : 1f);
+            setTextIfChanged(pingAllButton, pending ? "Пинг…" : "Пропинговать все");
+            if (pingAllButton.isEnabled() == pending) {
+                pingAllButton.setEnabled(!pending);
+                pingAllButton.setAlpha(pending ? 0.55f : 1f);
+            }
+        }
+        if (refreshSubButton != null) {
+            int visibility = subscriptionUrl.isEmpty() ? View.GONE : View.VISIBLE;
+            if (refreshSubButton.getVisibility() != visibility) {
+                refreshSubButton.setVisibility(visibility);
+            }
+            setTextIfChanged(refreshSubButton, subRefreshing ? "…" : "Обновить");
+            if (refreshSubButton.isEnabled() == subRefreshing) {
+                refreshSubButton.setEnabled(!subRefreshing);
+                refreshSubButton.setAlpha(subRefreshing ? 0.55f : 1f);
+            }
+        }
+    }
+
+    private void setTextIfChanged(TextView view, CharSequence text) {
+        if (view == null) {
+            return;
+        }
+        CharSequence current = view.getText();
+        if (current == null || !current.toString().contentEquals(text)) {
+            view.setText(text);
         }
     }
 
@@ -1050,6 +1446,7 @@ public class MainActivity extends Activity {
             serverDialog = null;
         }
         pingAllButton = null;
+        refreshSubButton = null;
         serverRowsList.clear();
     }
 
@@ -1122,6 +1519,7 @@ public class MainActivity extends Activity {
         super.onResume();
         handler.removeCallbacks(uiTick);
         handler.post(uiTick);
+        maybeAutoRefreshSubscription();
     }
 
     @Override

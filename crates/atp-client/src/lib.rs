@@ -6,3 +6,4 @@
 pub mod client;
 pub mod helper;
 pub mod status;
+pub mod subscription;

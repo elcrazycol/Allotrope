@@ -206,7 +206,7 @@ install_atomic() {
 export DEBIAN_FRONTEND=noninteractive
 info "Installing base packages (apt)..."
 apt-get update -qq
-PKGS=(ca-certificates curl iproute2 iptables openssl procps)
+PKGS=(ca-certificates curl iproute2 iptables openssl procps sqlite3)
 if [ -n "$DOMAIN" ]; then PKGS+=(certbot); fi
 apt-get install -y -qq --no-install-recommends "${PKGS[@]}" >/dev/null
 ok "Base packages installed"
@@ -476,11 +476,59 @@ chmod 600 "$USERS_DB" "$ETC/subscription.txt" 2>/dev/null || true
 chmod 600 "$ETC/install.env"
 
 # ---------------------------------------------------------------------------
+# Daily backups of users/central DBs (SQLite online backup) + subscription cfg.
+# ---------------------------------------------------------------------------
+cat > /usr/local/sbin/atp-backup.sh <<'BACKUP'
+#!/bin/sh
+# Daily root-only backups of Allotrope SQLite DBs and subscription config.
+set -eu
+umask 077
+SRC=/etc/allotrope
+DST=/var/backups/allotrope
+mkdir -p "$DST"
+chmod 700 "$DST"
+TS="$(date +%Y%m%d-%H%M%S)"
+for name in users central; do
+  db="$SRC/$name.db"
+  [ -f "$db" ] || continue
+  sqlite3 "$db" ".timeout 5000" ".backup '$DST/${name}-${TS}.db'"
+  chmod 600 "$DST/${name}-${TS}.db"
+done
+for name in subscription.txt install.env; do
+  [ -f "$SRC/$name" ] && cp -p "$SRC/$name" "$DST/${name%.*}-${TS}.${name##*.}"
+done
+find "$DST" -type f -mtime +30 -delete 2>/dev/null || true
+BACKUP
+chmod 0755 /usr/local/sbin/atp-backup.sh
+cat > /etc/systemd/system/atp-backup.service <<'UNIT'
+[Unit]
+Description=Allotrope daily database backup
+After=atp-nat.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/atp-backup.sh
+UNIT
+cat > /etc/systemd/system/atp-backup.timer <<'UNIT'
+[Unit]
+Description=Daily Allotrope backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+# ---------------------------------------------------------------------------
 # Start everything.
 # ---------------------------------------------------------------------------
 systemctl daemon-reload
 systemctl enable atp-nat.service >/dev/null 2>&1 || true
 systemctl restart atp-nat.service
+systemctl enable --now atp-backup.timer >/dev/null 2>&1 || true
 systemctl enable atp-media.service >/dev/null 2>&1 || true
 systemctl restart atp-media.service
 if [ -n "$TLS_DOMAIN" ]; then
@@ -530,4 +578,5 @@ printf '  Agent token: sudo cat %s (agent on https://<domain>:8443 for central p
 printf '  Clients & guide: %s\n' "$WIKI_URL"
 printf '  Releases:        %s\n' "$RELEASES_URL"
 printf '  Logs:            journalctl -u atp-tls -u atp-media -f  (do not run services with --verbose)\n'
+printf '  Backups:         /var/backups/allotrope (daily 03:30, 30 days; restore by copying DB back)\n'
 printf '  Re-run this installer any time to update (identity + certificate are kept).\n\n'

@@ -27,8 +27,8 @@ pub use media::{
     connect_media, connect_media_with_shaping, MediaCarrier, MediaListener, MediaShaping,
 };
 pub use tls_ws::{
-    connect_tls_ws, TlsClientOptions, TlsServerOptions, TlsWsClientStream, TlsWsListener,
-    TlsWsServerStream, DEFAULT_WS_PATH,
+    connect_tls_ws, HttpHandler, HttpResponse, TlsClientOptions, TlsServerOptions,
+    TlsWsClientStream, TlsWsListener, TlsWsServerStream, DEFAULT_WS_PATH,
 };
 
 /// Envelope tags shared by the M1 UDP carrier and the M2 TLS/WS carrier.

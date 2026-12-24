@@ -7,6 +7,8 @@
 //!  * `requestPing()` → one encrypted PING/PONG to the active server
 //!  * `startPingAll(key, carrier)` / `pingsJson()` → concurrent probe of every server
 //!  * `stopSession()` → cancels the active session
+//!  * `setDeviceName(name)` → stable device label shown in the central panel
+//!  * `fetchSubscription(url)` → fetch live subscription JSON
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -88,6 +90,24 @@ struct PendingConn {
 fn pending_conn_slot() -> &'static Mutex<Option<PendingConn>> {
     static PENDING: OnceLock<Mutex<Option<PendingConn>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(None))
+}
+
+fn device_name_slot() -> &'static Mutex<String> {
+    static DEVICE: OnceLock<Mutex<String>> = OnceLock::new();
+    DEVICE.get_or_init(|| Mutex::new("Android".to_string()))
+}
+
+fn device_name() -> Option<String> {
+    let value = device_name_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim()
+        .to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.chars().take(120).collect())
+    }
 }
 
 fn jstring(env: &mut JNIEnv, value: String) -> jstring {
@@ -295,7 +315,7 @@ fn start_session(
                     status_worker.set_disconnected();
                     return;
                 }
-                let plan = match l3_plan_with_failover(
+                let mut plan = match l3_plan_with_failover(
                     &profile,
                     &chosen,
                     Some(&carrier),
@@ -313,6 +333,12 @@ fn start_session(
                         return;
                     }
                 };
+                for opts in std::iter::once(&mut plan.primary)
+                    .chain(plan.failovers.iter_mut())
+                    .chain(plan.protocol_alternates.iter_mut())
+                {
+                    opts.device = device_name();
+                }
                 let dev = match TunDevice::from_fd(fd, "vpn") {
                     Ok(dev) => dev,
                     Err(e) => {
@@ -478,6 +504,7 @@ fn choose_carrier(key: &str, carrier: &str, selection: &str) -> Result<String, S
     let auth = endpoint.server.auth_token().map(|token| ConnectAuth {
         token: token.to_string(),
         requested_ip: None,
+        device: device_name(),
     });
     let addr = runtime
         .block_on(resolve_server_addr(&l3.server))
@@ -700,4 +727,51 @@ pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_stopSession(
             .unwrap_or_else(|e| e.into_inner());
         pending.take();
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_setDeviceName(
+    mut env: JNIEnv,
+    _class: JClass,
+    name: JString,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Ok(value) = jstr(&mut env, &name) {
+            *device_name_slot().lock().unwrap_or_else(|e| e.into_inner()) = value;
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_fetchSubscription(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jstring {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let url = jstr(&mut env, &url)?;
+        atp_client::subscription::fetch_subscription_blocking(&url)
+    }));
+    let json = match out {
+        Ok(Ok(data)) => json!({
+            "ok": true,
+            "key": data.key,
+            "status": data.sub_status,
+            "issued_at": data.issued_at,
+            "user": {
+                "name": data.user,
+                "enabled": data.enabled,
+                "quota_bytes": data.quota_bytes,
+                "used_bytes": data.used_bytes,
+                "expires_at": data.expires_at,
+                "max_devices": data.max_devices,
+                "active_leases": data.active_leases,
+            },
+            "servers": data.servers,
+        })
+        .to_string(),
+        Ok(Err(error)) => json!({"ok": false, "error": error}).to_string(),
+        Err(_) => json!({"ok": false, "error": "native panic"}).to_string(),
+    };
+    jstring(&mut env, json)
 }

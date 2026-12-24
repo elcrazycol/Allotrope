@@ -1238,6 +1238,15 @@ impl Node {
                     self.shutdown = true;
                 }
             }
+            CtrlMsg::DeviceInfo { name } => {
+                if self.role == NodeRole::Server {
+                    if let (Some(authenticator), Some(state)) =
+                        (self.config.authenticator.clone(), self.auth_state.as_ref())
+                    {
+                        authenticator.set_device(&state.lease_id, &name);
+                    }
+                }
+            }
         }
         Ok(())
     }

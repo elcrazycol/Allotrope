@@ -113,7 +113,7 @@ tbody tr:hover{background:rgba(79,140,255,.025)}
 .cell-traffic{min-width:132px}
 .cell-traffic .t{font-size:11.5px;color:#c5cedd;white-space:nowrap}
 .cell-actions{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
-.actions-col{width:250px;white-space:normal;text-align:right}
+.actions-col{width:300px;min-width:300px;white-space:normal;text-align:right}
 .mobile-cards{display:none}
 
 /* servers */
@@ -146,7 +146,15 @@ tbody tr:hover{background:rgba(79,140,255,.025)}
 .qr-wrap{background:#f2f5f9;border-radius:12px;padding:10px;display:grid;place-items:center}
 .qr-wrap svg{width:100%;height:auto;display:block}
 .qr-key{font:10.5px/1.55 var(--mono);color:#c5cedd;word-break:break-all;background:#080c11;border:1px solid var(--line-soft);border-radius:10px;padding:9px 10px;max-height:150px;overflow:auto}
+.key-label{font:10px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted-2);margin:10px 0 5px}
+.key-label:first-child{margin-top:0}
 .key-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
+.device-list{display:grid;gap:8px}
+.device-row{display:flex;align-items:flex-start;gap:10px;padding:10px;border:1px solid var(--line-soft);border-radius:10px;background:#0c1118;min-width:0}
+.device-row .info{min-width:0;flex:1}
+.device-row .name{font-size:12.5px;font-weight:650;overflow-wrap:anywhere}
+.device-row .meta{font-size:11px;color:var(--muted-2);margin-top:3px;overflow-wrap:anywhere}
+.device-row .btn{flex:none}
 .key-meta{font-size:11px;color:var(--muted-2);margin-top:8px;line-height:1.6}
 .toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%) translateY(14px);z-index:90;background:#111823;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:9px 13px;font-size:12.5px;box-shadow:0 18px 50px rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:.18s}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -297,7 +305,7 @@ tbody tr:hover{background:rgba(79,140,255,.025)}
           </div>
         </div>
         <div class="info-box">
-          <b>Как добавить сервер:</b> на нём должен быть установлен Allotrope с агентом на <code>0.0.0.0:8443</code> (TLS-сертификат тот же). Укажи URL <code>https://домен:8443</code> и токен агента: <code>sudo cat /etc/allotrope/agent.token</code>. Порт 8443 должен быть открыт в файрволе.</div>
+          <b>Как добавить сервер:</b> на нём должен быть установлен Allotrope с агентом на <code>0.0.0.0:8443</code> (TLS-сертификат тот же). Укажи URL <code>https://домен:8443</code> и токен агента: <code>sudo cat /etc/allotrope/agent.token</code>. Порт 8443 должен быть открыт в файрволе. Для списка устройств и кика по одному устройству на удалённом сервере нужен агент v0.10.0+.</div>
         <div id="serversGrid" class="servers-grid"></div>
       </section>
     </main>
@@ -341,20 +349,40 @@ tbody tr:hover{background:rgba(79,140,255,.025)}
 <div id="keyModal" class="modal hidden">
   <div class="modal-card wide">
     <h2 id="keyTitle">Ключ пользователя</h2>
-    <p class="modal-sub">Один ключ <code>ATP1-…</code> для всех серверов. Одинаков на всех устройствах пользователя.</p>
+    <p class="modal-sub">Ссылка подписки обновляет ключ, серверы, трафик и срок действия автоматически. Ключ <code>ATP1-…</code> можно использовать вручную.</p>
     <div class="qr-layout">
       <div class="qr-wrap" id="qrBox"></div>
       <div>
+        <div class="key-label">Ссылка подписки · автообновление</div>
+        <div class="qr-key" id="subText"></div>
+        <div class="key-actions">
+          <button class="btn primary small" id="subCopy" type="button">Копировать ссылку</button>
+          <button class="btn small" id="subQr" type="button">QR подписки</button>
+        </div>
+        <div class="key-label">Ключ ATP1-… · вручную</div>
         <div class="qr-key" id="keyText"></div>
         <div class="key-actions">
-          <button class="btn primary small" id="keyCopy" type="button">Копировать ключ</button>
-          <button class="btn small" id="keyReissue" type="button">Перевыпустить</button>
+          <button class="btn small" id="keyCopy" type="button">Копировать ключ</button>
+          <button class="btn small" id="keyQr" type="button">QR ключа</button>
+          <button class="btn danger small" id="keyReissue" type="button">Перевыпустить</button>
         </div>
         <div class="key-meta" id="keyMeta"></div>
       </div>
     </div>
     <div class="modal-actions">
       <button class="btn" type="button" id="keyClose">Готово</button>
+    </div>
+  </div>
+</div>
+
+<!-- devices modal -->
+<div id="devicesModal" class="modal hidden">
+  <div class="modal-card wide">
+    <h2 id="devicesTitle">Устройства</h2>
+    <p class="modal-sub">Активные сессии пользователя на всех серверах. Можно отключить одно устройство.</p>
+    <div id="devicesList"></div>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="devicesClose">Готово</button>
     </div>
   </div>
 </div>
@@ -511,7 +539,8 @@ function render() {
   // user actions markup
   const actionsFor = (u) => {
     const b = [];
-    b.push(`<button class="btn small soft" data-action="key" data-id="${u.id}" title="Ключ и QR">Ключ</button>`);
+    b.push(`<button class="btn small soft" data-action="key" data-id="${u.id}" title="Ключ, ссылка подписки и QR">Ключ</button>`);
+    b.push(`<button class="btn small" data-action="devices" data-id="${u.id}">Устройства</button>`);
     b.push(`<button class="btn small" data-action="edit" data-id="${u.id}">Изменить</button>`);
     b.push(`<button class="btn small" data-action="toggle" data-id="${u.id}">${u.enabled ? 'Выкл.' : 'Вкл.'}</button>`);
     b.push(`<button class="btn small" data-action="reset" data-id="${u.id}">Сброс</button>`);
@@ -571,54 +600,119 @@ function render() {
     <div class="server-top">
       <span class="dot ${s.online ? '' : 'off'}" style="margin-top:6px"></span>
       <div style="min-width:0"><div class="name">${esc(s.name)} ${s.is_local ? '<span class="badge blue">локальный</span>' : ''}</div><div class="host">${esc(s.host)}</div></div>
-      <div class="actions">${s.is_local ? '' : `<button class="btn small danger" data-server-action="delete" data-server-id="${s.id}">Убрать</button>`}</div>
+      <div class="actions">
+        <button class="btn small" data-server-action="rename" data-server-id="${s.id}">Переименовать</button>
+        ${s.is_local ? '' : `<button class="btn small danger" data-server-action="delete" data-server-id="${s.id}">Убрать</button>`}
+      </div>
     </div>
     <div class="server-meta">
       ${s.is_local ? '<div class="row"><b>Транспорт</b><span>локальный AuthService (без HTTP)</span></div>' : `<div class="row"><b>URL</b><span>${esc(s.base_url || '—')}</span></div>`}
+      <div class="row"><b>Агент</b><span>${s.agent_version ? 'v' + esc(s.agent_version) : (s.is_local ? 'встроенный' : '—')}</span></div>
       <div class="row"><b>Последний sync</b><span>${esc(fmtDateTime(s.last_seen))}</span></div>
     </div>
     ${s.last_error ? `<div class="server-error">${esc(s.last_error)}</div>` : ''}
   </article>`).join('') : '<div class="empty" style="grid-column:1/-1">Серверы ещё не добавлены.</div>';
 
-  // update key modal if open
+  // update modals if open
   if (!$('keyModal').classList.contains('hidden') && keyModalUserId != null) {
     const u = users.find(x => x.id === keyModalUserId);
     if (u) fillKeyModal(u);
   }
+  if (!$('devicesModal').classList.contains('hidden')) renderDevicesModal();
 }
 
 let keyModalUserId = null;
-let keySvgCache = {};
+let keyModalQrMode = 'sub';
+let qrCache = new Map();
+let devicesModalUserId = null;
 
-async function fillKeyModal(user) {
+function keyModalCurrentText(user) {
+  const sub = user.subscription_url || '';
+  const key = user.full_key || '';
+  const text = keyModalQrMode === 'sub' && sub ? sub : key;
+  return text;
+}
+
+async function renderKeyQr(text) {
+  const box = $('qrBox');
+  if (!text) { box.innerHTML = ''; return; }
+  let svg = qrCache.get(text);
+  if (!svg) {
+    try {
+      const data = await api('/api/qr', {method: 'POST', body: {text}});
+      svg = data.svg;
+      qrCache.set(text, svg);
+    } catch (e) { svg = ''; }
+  }
+  if (keyModalCurrentText(state.users.find(u => u.id === keyModalUserId) || {}) === text) {
+    box.innerHTML = svg || '';
+  }
+}
+
+function fillKeyModal(user) {
   keyModalUserId = user.id;
   $('keyTitle').textContent = 'Ключ · ' + user.name;
   const key = user.full_key || '';
+  const sub = user.subscription_url || '';
+  if (keyModalQrMode === 'sub' && !sub) keyModalQrMode = 'key';
+  if (keyModalQrMode === 'key' && !key) keyModalQrMode = sub ? 'sub' : 'key';
+  $('subText').textContent = sub || 'Ссылка подписки недоступна — проверь серверы.';
   $('keyText').textContent = key || 'Ключ недоступен — проверь серверы и перевыпусти.';
+  $('subCopy').classList.toggle('hidden', !sub);
+  $('subQr').classList.toggle('hidden', !sub);
+  $('subQr').classList.toggle('soft', keyModalQrMode === 'sub');
+  $('keyQr').classList.toggle('soft', keyModalQrMode === 'key');
   const servers = user.server_usage || [];
   $('keyMeta').innerHTML = servers.length
     ? 'Серверы в ключе: ' + servers.map(s => `${esc(s.server_name)} (${fmtBytes(s.used_bytes)}, ${s.active_leases} онлайн)`).join(' · ')
     : 'Один ключ на все серверы пользователя.';
   $('keyReissue').classList.toggle('hidden', !key);
-  if (!key) { $('qrBox').innerHTML = ''; return; }
-  if (keySvgCache[user.id] === key) {
-    $('qrBox').innerHTML = keySvgCache['svg_' + user.id] || '';
-    return;
-  }
-  try {
-    const data = await api('/api/qr', {method: 'POST', body: {text: key}});
-    keySvgCache[user.id] = key;
-    keySvgCache['svg_' + user.id] = data.svg;
-    $('qrBox').innerHTML = data.svg;
-  } catch (e) { $('qrBox').innerHTML = ''; }
+  const text = keyModalCurrentText(user);
+  if (text) renderKeyQr(text); else $('qrBox').innerHTML = '';
 }
 function openKeyModal(user) {
+  keyModalQrMode = user.subscription_url ? 'sub' : 'key';
   $('keyModal').classList.remove('hidden');
   fillKeyModal(user);
 }
 function closeKeyModal() {
   $('keyModal').classList.add('hidden');
   keyModalUserId = null;
+}
+
+function renderDevicesModal() {
+  if ($('devicesModal').classList.contains('hidden')) return;
+  const user = state.users.find(u => u.id === devicesModalUserId);
+  if (!user) { closeDevicesModal(); return; }
+  $('devicesTitle').textContent = 'Устройства · ' + user.name;
+  const devices = user.devices || [];
+  if (!devices.length) {
+    $('devicesList').innerHTML = '<div class="empty">Нет активных устройств. Список обновляется каждые 10 секунд.</div>';
+    return;
+  }
+  $('devicesList').innerHTML = '<div class="device-list">' + devices.map(d => {
+    const server = d.server_name || 'локальный';
+    const name = d.device || 'Устройство без имени';
+    const meta = [
+      server,
+      d.ip ? 'IP ' + d.ip : '',
+      d.carrier || '',
+      d.updated_at ? 'активно ' + fmtDateTime(d.updated_at) : ''
+    ].filter(Boolean).join(' · ');
+    return `<div class="device-row">
+      <div class="info"><div class="name">${esc(name)}</div><div class="meta">${esc(meta)}</div></div>
+      <button class="btn small danger" data-device-kick="${user.id}" data-lease="${esc(d.lease_id)}">Отключить</button>
+    </div>`;
+  }).join('') + '</div>';
+}
+function openDevicesModal(user) {
+  devicesModalUserId = user.id;
+  $('devicesModal').classList.remove('hidden');
+  renderDevicesModal();
+}
+function closeDevicesModal() {
+  $('devicesModal').classList.add('hidden');
+  devicesModalUserId = null;
 }
 function openEdit(user) {
   $('editId').value = user ? user.id : '';
@@ -686,19 +780,44 @@ $('editCancel').addEventListener('click', closeEdit);
 $('editModal').addEventListener('click', e => { if (e.target === $('editModal')) closeEdit(); });
 $('keyClose').addEventListener('click', closeKeyModal);
 $('keyModal').addEventListener('click', e => { if (e.target === $('keyModal')) closeKeyModal(); });
+$('subCopy').addEventListener('click', () => copyText($('subText').textContent, 'Ссылка подписки скопирована'));
 $('keyCopy').addEventListener('click', () => copyText($('keyText').textContent, 'Ключ скопирован'));
+$('subQr').addEventListener('click', () => {
+  keyModalQrMode = 'sub';
+  const u = state.users.find(x => x.id === keyModalUserId);
+  if (u) fillKeyModal(u);
+});
+$('keyQr').addEventListener('click', () => {
+  keyModalQrMode = 'key';
+  const u = state.users.find(x => x.id === keyModalUserId);
+  if (u) fillKeyModal(u);
+});
+$('devicesClose').addEventListener('click', closeDevicesModal);
+$('devicesModal').addEventListener('click', e => { if (e.target === $('devicesModal')) closeDevicesModal(); });
+$('devicesList').addEventListener('click', async e => {
+  const b = e.target.closest('[data-device-kick]');
+  if (!b) return;
+  const uid = Number(b.dataset.deviceKick);
+  const lease = b.dataset.lease;
+  try {
+    const res = await api(`/api/users/${uid}/devices/${encodeURIComponent(lease)}/kick`, {method: 'POST', body: {}});
+    await loadState();
+    renderDevicesModal();
+    toast((res.errors && res.errors.length) ? 'Устройство отключено не на всех серверах' : 'Устройство отключено');
+  } catch (err) { toast(err.message); }
+});
 $('keyReissue').addEventListener('click', async () => {
   if (keyModalUserId == null) return;
   const u = state.users.find(x => x.id === keyModalUserId);
   if (!u) return;
-  if (!confirm(`Перевыпустить ключ для «${u.name}»? Старый ключ перестанет работать.`)) return;
+  if (!confirm(`Перевыпустить ключ и ссылку подписки для «${u.name}»? Старые ключ и ссылка перестанут работать.`)) return;
   try {
     const res = await api(`/api/users/${u.id}/rekey`, {method: 'POST', body: {}});
-    keySvgCache = {};
+    qrCache = new Map();
     await loadState();
     const updated = state.users.find(x => x.id === u.id);
     if (updated) fillKeyModal(updated);
-    toast((res.errors && res.errors.length) ? 'Ключ перевыпущен, но часть серверов недоступна' : 'Ключ перевыпущен');
+    toast((res.errors && res.errors.length) ? 'Ключ перевыпущен, но часть серверов недоступна' : 'Ключ и ссылка подписки перевыпущены');
   } catch (e) { toast(e.message); }
 });
 
@@ -740,6 +859,8 @@ async function handleUserAction(action, id) {
   try {
     if (action === 'key') {
       openKeyModal(user);
+    } else if (action === 'devices') {
+      openDevicesModal(user);
     } else if (action === 'edit') {
       openEdit(user);
     } else if (action === 'toggle') {
@@ -795,16 +916,31 @@ $('serverForm').addEventListener('submit', async e => {
   } catch (e) { toast(e.message); }
 });
 $('serversGrid').addEventListener('click', async e => {
-  const b = e.target.closest('[data-server-action="delete"]');
+  const b = e.target.closest('[data-server-action]');
   if (!b) return;
   const id = Number(b.dataset.serverId);
   const s = state.servers.find(x => x.id === id);
-  if (!confirm(`Убрать сервер «${s ? s.name : id}» из центральной панели? Пользователи на нём останутся.`)) return;
-  try {
-    await api(`/api/servers/${id}`, {method: 'DELETE'});
-    await loadState();
-    toast('Сервер убран');
-  } catch (err) { toast(err.message); }
+  if (b.dataset.serverAction === 'rename') {
+    const value = prompt('Название сервера (попадёт в ключи и подписки):', s ? s.name : '');
+    if (value == null) return;
+    const name = value.trim();
+    if (!name) { toast('Название не может быть пустым'); return; }
+    if (s && name === s.name) return;
+    try {
+      await api(`/api/servers/${id}/rename`, {method: 'POST', body: {name}});
+      await loadState();
+      toast('Сервер переименован');
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  if (b.dataset.serverAction === 'delete') {
+    if (!confirm(`Убрать сервер «${s ? s.name : id}» из центральной панели? Пользователи на нём останутся.`)) return;
+    try {
+      await api(`/api/servers/${id}`, {method: 'DELETE'});
+      await loadState();
+      toast('Сервер убран');
+    } catch (err) { toast(err.message); }
+  }
 });
 
 (async () => {

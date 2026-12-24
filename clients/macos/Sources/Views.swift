@@ -114,6 +114,22 @@ struct MenuBarView: View {
                     .lineLimit(2)
             }
 
+            if model.hasSubscription {
+                HStack(spacing: 6) {
+                    Button {
+                        model.fetchSubscription(manual: true)
+                    } label: {
+                        Label(model.subRefreshing ? "Обновление…" : "Обновить подписку",
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.subRefreshing)
+                    Spacer()
+                }
+            }
+
             if model.status.state == "connected" {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.path.ecg")
@@ -177,13 +193,15 @@ struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var keyDraft: String
     @State private var carrierDraft: String
+    @State private var intervalDraft: Int
     var onClose: () -> Void
 
     init(model: AppModel, onClose: @escaping () -> Void) {
         self.model = model
         self.onClose = onClose
-        _keyDraft = State(initialValue: model.key)
+        _keyDraft = State(initialValue: model.subscriptionUrl.isEmpty ? model.key : model.subscriptionUrl)
         _carrierDraft = State(initialValue: model.carrierChoice)
+        _intervalDraft = State(initialValue: model.subIntervalHours)
     }
 
     private var trimmedKey: String {
@@ -192,9 +210,9 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Ключ подписки")
+            Text("Ключ или ссылка подписки")
                 .font(.system(size: 15, weight: .semibold))
-            Text("Вставь ключ вида ATP1-…, который выдаёт сервер Allotrope.")
+            Text("Вставь ключ ATP1-… или ссылку https://…/sub/… — по ссылке ключ, серверы, трафик и срок обновляются автоматически.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
@@ -222,6 +240,25 @@ struct SettingsView: View {
                 .labelsHidden()
             }
 
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Обновление подписки")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Picker("Обновление подписки", selection: $intervalDraft) {
+                    Text("Каждые 3 часа").tag(3)
+                    Text("Каждые 6 часов").tag(6)
+                    Text("Каждые 12 часов").tag(12)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                if let error = model.subError, !error.isEmpty {
+                    Text(error)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                }
+            }
+
             HStack {
                 Text("При следующем подключении")
                     .font(.system(size: 10))
@@ -230,8 +267,9 @@ struct SettingsView: View {
                 Button("Закрыть") { onClose() }
                     .keyboardShortcut(.cancelAction)
                 Button("Сохранить") {
-                    model.saveSettings(key: keyDraft, carrier: carrierDraft)
-                    onClose()
+                    if model.saveSettings(key: keyDraft, carrier: carrierDraft, intervalHours: intervalDraft) {
+                        onClose()
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(trimmedKey.isEmpty)

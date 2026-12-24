@@ -46,4 +46,15 @@ final class AtpNative {
 
     /** Cancels the active session (tun fd is closed by the service). */
     static native void stopSession();
+
+    /** Stable device label shown in the central panel's device list. */
+    static native void setDeviceName(String name);
+
+    /**
+     * Fetches a live subscription URL. Returns JSON:
+     * {ok, key, user, enabled, quota_bytes, used_bytes, expires_at, max_devices,
+     *  active_leases, sub_status, issued_at, servers:[{name,host,online,used_bytes,active_leases}]}
+     * or {ok:false, error}. Call from a background thread.
+     */
+    static native String fetchSubscription(String url);
 }

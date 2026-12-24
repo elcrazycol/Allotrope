@@ -15,8 +15,15 @@ final class AppModel: ObservableObject {
     @Published var profileName: String = ""
     @Published var metaUser: String = ""
     @Published var metaQuotaBytes: UInt64?
+    @Published var metaUsedBytes: Int64?
     @Published var metaExpiresAt: UInt64?
     @Published var metaMaxDevices: Int?
+    @Published var subscriptionUrl: String
+    @Published var subIntervalHours: Int
+    @Published var subStatus: String?
+    @Published var subError: String?
+    @Published var subRefreshing = false
+    @Published var lastSubRefresh: Date?
     @Published var key: String
     @Published var carrierChoice: String
     @Published var serverSelection: String
@@ -34,16 +41,39 @@ final class AppModel: ObservableObject {
     private var installing = false
     private var catalogLoading = false
     private var lastCatalogAttempt = Date.distantPast
+    private var lastSubAttempt = Date.distantPast
+    private var deviceName: String = "macOS"
 
     init() {
         key = UserDefaults.standard.string(forKey: "subscriptionKey") ?? ""
         carrierChoice = UserDefaults.standard.string(forKey: "carrierChoice") ?? ""
         serverSelection = UserDefaults.standard.string(forKey: "serverSelection") ?? AppModel.autoSelection
+        subscriptionUrl = UserDefaults.standard.string(forKey: "subscriptionUrl") ?? ""
+        let storedInterval = UserDefaults.standard.integer(forKey: "subIntervalHours")
+        subIntervalHours = AppModel.normalizeInterval(storedInterval)
+        let storedDevice = UserDefaults.standard.string(forKey: "deviceName") ?? ""
+        if storedDevice.isEmpty {
+            let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            let suffix = String(format: "%04x", Int.random(in: 0...0xffff))
+            deviceName = "macOS · \(host) · \(suffix)"
+            UserDefaults.standard.set(deviceName, forKey: "deviceName")
+        } else {
+            deviceName = storedDevice
+        }
+        let ts = UserDefaults.standard.double(forKey: "lastSubRefresh")
+        lastSubRefresh = ts > 0 ? Date(timeIntervalSince1970: ts) : nil
         startPolling()
         if !key.isEmpty {
             refreshCatalog()
         }
+        maybeAutoRefreshSubscription()
     }
+
+    static func normalizeInterval(_ value: Int) -> Int {
+        return value == 6 || value == 12 ? value : 3
+    }
+
+    var hasSubscription: Bool { !subscriptionUrl.isEmpty }
 
     var isOn: Bool { status.isOn }
     var hasKey: Bool { !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -101,7 +131,14 @@ final class AppModel: ObservableObject {
     var metaLine: String {
         var parts: [String] = []
         if !metaUser.isEmpty { parts.append(metaUser) }
-        if let quota = metaQuotaBytes {
+        if let used = metaUsedBytes, used >= 0 {
+            let usedText = formatBytes(UInt64(used))
+            if let quota = metaQuotaBytes {
+                parts.append("\(usedText) / \(formatBytes(quota))")
+            } else {
+                parts.append(usedText)
+            }
+        } else if let quota = metaQuotaBytes {
             parts.append(quota == 0 ? "лимит 0 Б" : "лимит \(formatBytes(quota))")
         }
         if let expires = metaExpiresAt {
@@ -138,25 +175,118 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func saveSettings(key newKey: String, carrier: String) {
+    @discardableResult
+    func saveSettings(key newKey: String, carrier: String, intervalHours: Int) -> Bool {
         let trimmed = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let isUrl = trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://")
+        if !isUrl && !trimmed.hasPrefix("ATP1-") {
+            errorText = "Нужен ключ ATP1-… или ссылка подписки https://…/sub/…"
+            return false
+        }
+        let carrierChanged = carrier != carrierChoice
+        subIntervalHours = AppModel.normalizeInterval(intervalHours)
+        UserDefaults.standard.set(subIntervalHours, forKey: "subIntervalHours")
+        errorText = nil
+        if isUrl {
+            let urlChanged = trimmed != subscriptionUrl
+            subscriptionUrl = trimmed
+            UserDefaults.standard.set(trimmed, forKey: "subscriptionUrl")
+            carrierChoice = carrier
+            UserDefaults.standard.set(carrier, forKey: "carrierChoice")
+            if urlChanged {
+                subError = nil
+                subStatus = nil
+                lastSubAttempt = .distantPast
+                lastSubRefresh = nil
+                UserDefaults.standard.removeObject(forKey: "lastSubRefresh")
+                metaUsedBytes = nil
+            }
+            if carrierChanged && status.isOn { disconnect() }
+            fetchSubscription(manual: true)
+            return true
+        }
+        let urlRemoved = !subscriptionUrl.isEmpty
+        subscriptionUrl = ""
+        UserDefaults.standard.removeObject(forKey: "subscriptionUrl")
         let changed = trimmed != key
         key = trimmed
         carrierChoice = carrier
         UserDefaults.standard.set(trimmed, forKey: "subscriptionKey")
         UserDefaults.standard.set(carrier, forKey: "carrierChoice")
-        errorText = nil
-        if changed {
+        if changed || urlRemoved {
             servers = []
             pings = [:]
             metaUser = ""
             metaQuotaBytes = nil
+            metaUsedBytes = nil
             metaExpiresAt = nil
             metaMaxDevices = nil
+            subStatus = nil
+            subError = nil
+            lastSubRefresh = nil
+            UserDefaults.standard.removeObject(forKey: "lastSubRefresh")
             refreshCatalog()
             if status.isOn { disconnect() }
-        } else if carrier != carrierChoice && status.isOn {
+        } else if carrierChanged && status.isOn {
             disconnect()
+        }
+        return true
+    }
+
+    func fetchSubscription(manual: Bool = false) {
+        guard !subscriptionUrl.isEmpty, !subRefreshing else { return }
+        let url = subscriptionUrl
+        subRefreshing = true
+        lastSubAttempt = Date()
+        subError = nil
+        let device = deviceName
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var response: HelperResponse?
+            var failure: String?
+            do {
+                response = try HelperClient.fetchSubscription(url: url, device: device)
+            } catch {
+                failure = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.subRefreshing = false
+                guard url == self.subscriptionUrl else { return }
+                if let response, response.ok, let newKey = response.key, !newKey.isEmpty {
+                    self.key = newKey
+                    UserDefaults.standard.set(newKey, forKey: "subscriptionKey")
+                    if let user = response.user, !user.isEmpty { self.metaUser = user }
+                    self.metaQuotaBytes = response.quota_bytes
+                    self.metaExpiresAt = response.expires_at
+                    self.metaMaxDevices = response.max_devices
+                    self.metaUsedBytes = response.used_bytes
+                    self.subStatus = response.sub_status ?? "active"
+                    self.subError = nil
+                    let now = Date()
+                    self.lastSubRefresh = now
+                    UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "lastSubRefresh")
+                    self.errorText = nil
+                    self.refreshCatalog()
+                    if manual && self.status.isOn {
+                        self.objectWillChange.send()
+                    }
+                } else {
+                    let message = response?.error ?? failure ?? "не удалось обновить подписку"
+                    self.subError = message
+                    self.errorText = "Подписка: \(message)"
+                }
+            }
+        }
+    }
+
+    func maybeAutoRefreshSubscription() {
+        guard !subscriptionUrl.isEmpty, !subRefreshing else { return }
+        if Date().timeIntervalSince(lastSubAttempt) < 30 { return }
+        let lastTs = UserDefaults.standard.double(forKey: "lastSubRefresh")
+        let due = lastTs == 0 || Date().timeIntervalSince1970 - lastTs >= Double(subIntervalHours) * 3600
+        if due {
+            fetchSubscription(manual: false)
         }
     }
 
@@ -263,6 +393,7 @@ final class AppModel: ObservableObject {
                         && Date().timeIntervalSince(self.lastCatalogAttempt) > 3 {
                         self.refreshCatalog()
                     }
+                    self.maybeAutoRefreshSubscription()
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -282,9 +413,17 @@ final class AppModel: ObservableObject {
         if let user = response.user {
             metaUser = user
         }
-        metaQuotaBytes = response.quota_bytes
-        metaExpiresAt = response.expires_at
-        metaMaxDevices = response.max_devices
+        if response.quota_bytes != nil || response.expires_at != nil {
+            metaQuotaBytes = response.quota_bytes
+            metaExpiresAt = response.expires_at
+            metaMaxDevices = response.max_devices
+        }
+        if let used = response.used_bytes {
+            metaUsedBytes = used
+        }
+        if let status = response.sub_status {
+            subStatus = status
+        }
     }
 
     private func apply(_ response: HelperResponse) {
@@ -322,9 +461,10 @@ final class AppModel: ObservableObject {
         let key = self.key
         let carrier = carrierChoice.isEmpty ? nil : carrierChoice
         let server = serverSelection
+        let device = deviceName
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let response = try HelperClient.connect(key: key, carrier: carrier, server: server)
+                let response = try HelperClient.connect(key: key, carrier: carrier, server: server, device: device)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.busy = false

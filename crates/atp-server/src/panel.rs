@@ -322,8 +322,14 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
                 api_central_simple(central.delete_user(parse_id(id)?).await)
             }
             ("POST", ["api", "servers"]) => api_central_add_server(central, &req.body).await,
+            ("POST", ["api", "servers", id, "rename"]) => {
+                api_central_rename_server(central, parse_id(id)?, &req.body)
+            }
             ("DELETE", ["api", "servers", id]) => {
                 api_central_simple_sync(central.remove_server(parse_id(id)?))
+            }
+            ("POST", ["api", "users", id, "devices", lease, "kick"]) => {
+                api_central_simple(central.kick_device(parse_id(id)?, lease).await)
             }
             ("POST", ["api", "qr"]) => api_qr(&req.body).await,
             _ => Ok((404, json!({"ok": false, "error": "not found"}))),
@@ -353,6 +359,9 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
             api_reset_usage(&state, parse_id(id)?).await
         }
         ("POST", ["api", "users", id, "rekey"]) => api_rekey(&state, parse_id(id)?).await,
+        ("POST", ["api", "users", id, "devices", lease, "kick"]) => {
+            api_kick_device(&state, parse_id(id)?, lease)
+        }
         ("DELETE", ["api", "users", id]) => api_delete_user(&state, parse_id(id)?).await,
         _ => Ok((404, json!({"ok": false, "error": "not found"}))),
     };
@@ -426,6 +435,38 @@ async fn api_central_add_server(central: &CentralStore, body: &[u8]) -> Result<(
     let name = map.get("name").and_then(Value::as_str);
     let value = central.add_server(base_url, agent_token, name).await?;
     Ok((200, value))
+}
+
+fn api_central_rename_server(
+    central: &CentralStore,
+    server_id: i64,
+    body: &[u8],
+) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("name is required"))?;
+    let value = central.rename_server(server_id, name)?;
+    Ok((200, value))
+}
+
+fn api_kick_device(state: &PanelState, user_id: i64, lease_id: &str) -> Result<(u16, Value)> {
+    let user = state.auth.get_user(user_id)?;
+    if !user
+        .devices
+        .iter()
+        .any(|d| d.lease_id == lease_id.trim_matches('"'))
+    {
+        bail!("device not found");
+    }
+    let kicked = state
+        .auth
+        .kick_lease_for_user(user_id, lease_id.trim_matches('"'))?;
+    Ok((
+        200,
+        json!({"ok": true, "kicked": if kicked { 1 } else { 0 }}),
+    ))
 }
 
 async fn api_state(state: &PanelState) -> Result<(u16, Value)> {
@@ -530,6 +571,44 @@ async fn api_qr(body: &[u8]) -> Result<(u16, Value)> {
     Ok((200, json!({"ok": true, "svg": svg})))
 }
 
+/// HTTP route for the live subscription endpoint on TLS 443 and on the agent
+/// listener (useful for local HTTP tests). Returns `None` for other paths so
+/// the TLS listener can serve the decoy site.
+pub fn subscription_http_response(
+    central: &CentralStore,
+    method: &str,
+    path: &str,
+) -> Option<atp_carriers::HttpResponse> {
+    if method != "GET" {
+        return None;
+    }
+    let token = path.strip_prefix("/sub/")?;
+    let token = token.split('?').next().unwrap_or(token).trim_matches('/');
+    let (status, value) =
+        if token.is_empty() || token.len() > 128 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            (
+                404,
+                json!({"ok": false, "error": "subscription not found or revoked"}),
+            )
+        } else {
+            match central.subscription_payload(token) {
+                Ok(Some(v)) => (200, v),
+                Ok(None) => (
+                    404,
+                    json!({"ok": false, "error": "subscription not found or revoked"}),
+                ),
+                Err(e) => (500, json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        };
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    Some(atp_carriers::HttpResponse {
+        status,
+        content_type: "application/json; charset=utf-8".to_string(),
+        body,
+        headers: Vec::new(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Agent server (remote servers controlled by the central panel)
 // ---------------------------------------------------------------------------
@@ -538,8 +617,10 @@ struct AgentState {
     token: String,
     auth: Arc<AuthService>,
     template: Profile,
+    central: Option<Arc<CentralStore>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_agent(
     listen: &str,
     token: Option<String>,
@@ -548,6 +629,7 @@ pub fn spawn_agent(
     template: Profile,
     cert: Option<std::path::PathBuf>,
     key: Option<std::path::PathBuf>,
+    central: Option<Arc<CentralStore>>,
 ) -> Result<()> {
     ensure_tls_provider();
     let token = resolve_token(token, token_file)?;
@@ -557,6 +639,7 @@ pub fn spawn_agent(
         token,
         auth,
         template,
+        central,
     });
     let tls = match (cert, key) {
         (Some(cert), Some(key)) => Some(load_tls_acceptor(&cert, &key)?),
@@ -631,6 +714,15 @@ async fn handle_agent_conn<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(req) = read_request(&mut stream).await? else {
         return Ok(());
     };
+    if req.path.starts_with("/sub/") {
+        if let Some(central) = &state.central {
+            if let Some(resp) = subscription_http_response(central, &req.method, &req.path) {
+                return write_response(&mut stream, resp.status, &resp.content_type, &resp.body)
+                    .await;
+            }
+        }
+        return write_json(&mut stream, 404, json!({"ok": false, "error": "not found"})).await;
+    }
     if !req.path.starts_with("/agent/") {
         return write_json(&mut stream, 404, json!({"ok": false, "error": "not found"})).await;
     }
@@ -650,6 +742,7 @@ async fn handle_agent_conn<S: AsyncRead + AsyncWrite + Unpin>(
                 "ok": true,
                 "server": state.template.servers.first().cloned(),
                 "carrier": state.auth.carrier(),
+                "version": env!("CARGO_PKG_VERSION"),
             }),
         )),
         ("POST", ["agent", "users", "upsert"]) => agent_upsert(&state, &req.body),
@@ -680,12 +773,42 @@ async fn handle_agent_conn<S: AsyncRead + AsyncWrite + Unpin>(
             state.auth.delete_external(cid)?;
             Ok((200, json!({"ok": true})))
         }
+        ("POST", ["agent", "leases", "kick"]) => {
+            let map = parse_body(&req.body)?;
+            let lease_id = map
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("lease_id is required"))?;
+            let kicked = state.auth.kick_lease_any(lease_id)?;
+            Ok((
+                200,
+                json!({"ok": true, "kicked": if kicked { 1 } else { 0 }}),
+            ))
+        }
         ("GET", ["agent", "usage"]) => {
             let rows = state.auth.external_usage()?;
+            let mut by_user: std::collections::HashMap<String, Vec<Value>> =
+                std::collections::HashMap::new();
+            for (cid, lease) in state.auth.external_leases()? {
+                by_user.entry(cid).or_default().push(json!({
+                    "lease_id": lease.lease_id,
+                    "device": lease.device,
+                    "ip": lease.ip,
+                    "carrier": lease.carrier,
+                    "created_at": lease.created_at,
+                    "updated_at": lease.updated_at,
+                }));
+            }
             let users: Vec<Value> = rows
                 .into_iter()
                 .map(|(cid, used, leases)| {
-                    json!({"central_id": cid, "used_bytes": used, "active_leases": leases})
+                    let entries = by_user.remove(&cid).unwrap_or_default();
+                    json!({
+                        "central_id": cid,
+                        "used_bytes": used,
+                        "active_leases": leases,
+                        "leases": entries,
+                    })
                 })
                 .collect();
             Ok((200, json!({"ok": true, "users": users})))

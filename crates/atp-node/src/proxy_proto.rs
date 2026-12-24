@@ -17,6 +17,7 @@ pub const CTRL_OPEN_OK: u8 = 2;
 pub const CTRL_OPEN_ERR: u8 = 3;
 pub const CTRL_CLOSE: u8 = 4;
 pub const CTRL_LOGOUT: u8 = 5;
+pub const CTRL_DEVICE_INFO: u8 = 6;
 
 pub const SOCKS5_REP_SUCCESS: u8 = 0x00;
 pub const SOCKS5_REP_GENERAL_FAILURE: u8 = 0x01;
@@ -135,6 +136,13 @@ pub fn encode_ctrl(msg: &CtrlMsg) -> Vec<u8> {
         CtrlMsg::Logout => {
             out.push(CTRL_LOGOUT);
         }
+        CtrlMsg::DeviceInfo { name } => {
+            out.push(CTRL_DEVICE_INFO);
+            let bytes = name.as_bytes();
+            let len = bytes.len().min(255);
+            out.push(len as u8);
+            out.extend_from_slice(&bytes[..len]);
+        }
     }
     out
 }
@@ -188,6 +196,17 @@ pub fn decode_ctrl(buf: &[u8]) -> Result<CtrlMsg, &'static str> {
             }
             Ok(CtrlMsg::Logout)
         }
+        CTRL_DEVICE_INFO => {
+            let (&len, data) = rest.split_first().ok_or("short DEVICE_INFO")?;
+            let len = len as usize;
+            if data.len() != len {
+                return Err("bad DEVICE_INFO length");
+            }
+            let name = std::str::from_utf8(data)
+                .map_err(|_| "device name is not utf-8")?
+                .to_string();
+            Ok(CtrlMsg::DeviceInfo { name })
+        }
         _ => Err("unknown control opcode"),
     }
 }
@@ -211,6 +230,10 @@ pub enum CtrlMsg {
     },
     /// Graceful client shutdown: server releases the auth lease immediately.
     Logout,
+    /// Client -> server device label for the current authenticated lease.
+    DeviceInfo {
+        name: String,
+    },
 }
 
 // ---------------------------------------------------------------------------

@@ -64,14 +64,44 @@ impl TlsClientOptions {
     }
 }
 
-/// Server-side TLS/WS listener options.
+/// Plain HTTP response returned by an optional [`HttpHandler`].
 #[derive(Clone, Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Optional hook for extra HTTPS routes on the TLS listener (for example
+/// subscription downloads). Returning `None` falls through to the decoy site.
+pub type HttpHandler = Arc<dyn Fn(&str, &str) -> Option<HttpResponse> + Send + Sync>;
+
+/// Server-side TLS/WS listener options.
+#[derive(Clone)]
 pub struct TlsServerOptions {
     pub bind: SocketAddr,
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
     pub ws_path: String,
     pub handshake_timeout: Duration,
+    pub http_handler: Option<HttpHandler>,
+}
+
+impl std::fmt::Debug for TlsServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsServerOptions")
+            .field("bind", &self.bind)
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("ws_path", &self.ws_path)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field(
+                "http_handler",
+                &self.http_handler.as_ref().map(|_| "<handler>"),
+            )
+            .finish()
+    }
 }
 
 impl TlsServerOptions {
@@ -86,6 +116,7 @@ impl TlsServerOptions {
             key_path: key_path.into(),
             ws_path: DEFAULT_WS_PATH.to_string(),
             handshake_timeout: DEFAULT_TIMEOUT,
+            http_handler: None,
         }
     }
 }
@@ -378,6 +409,7 @@ impl TlsWsListener {
         };
         let decoy = DecoySite::new(ws_path.clone());
         let timeout = opts.handshake_timeout;
+        let http_handler = opts.http_handler.clone();
 
         let (tx, rx) = mpsc::channel::<TlsWsServerStream>(128);
         tokio::spawn(async move {
@@ -392,9 +424,17 @@ impl TlsWsListener {
                         let tx = tx.clone();
                         let ws_path = ws_path.clone();
                         let decoy = decoy.clone();
+                        let http_handler = http_handler.clone();
                         tokio::spawn(async move {
-                            if let Ok(Some(ws)) =
-                                handle_server_conn(stream, acceptor, ws_path, decoy, timeout).await
+                            if let Ok(Some(ws)) = handle_server_conn(
+                                stream,
+                                acceptor,
+                                ws_path,
+                                decoy,
+                                timeout,
+                                http_handler,
+                            )
+                            .await
                             {
                                 let _ = tx.send(ws).await;
                             }
@@ -424,12 +464,42 @@ impl TlsWsListener {
     }
 }
 
+async fn write_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    resp: &HttpResponse,
+) -> io::Result<()> {
+    let reason = match resp.status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
+        resp.status,
+        reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    for (k, v) in &resp.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&resp.body).await?;
+    Ok(())
+}
+
 async fn handle_server_conn(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     ws_path: String,
     decoy: DecoySite,
     timeout: Duration,
+    http_handler: Option<HttpHandler>,
 ) -> io::Result<Option<TlsWsServerStream>> {
     let mut tls = tokio::time::timeout(timeout, acceptor.accept(stream))
         .await
@@ -460,8 +530,17 @@ async fn handle_server_conn(
         return Ok(Some(WsTransport::new(ws)));
     }
 
-    // Everything else is served by the decoy site.
+    // Everything else is served by the decoy site unless an extra HTTPS route
+    // (for example the subscription endpoint) claims the request.
     let (method, path) = head.request_method_path().unwrap_or(("GET", "/"));
+    if let Some(handler) = http_handler.as_ref() {
+        if let Some(resp) = handler(method, path) {
+            write_http_response(&mut tls, &resp).await?;
+            let _ = tls.flush().await;
+            let _ = tls.shutdown().await;
+            return Ok(None);
+        }
+    }
     let resp = decoy.respond(method, path);
     let _ = tls.write_all(&resp).await;
     let _ = tls.flush().await;

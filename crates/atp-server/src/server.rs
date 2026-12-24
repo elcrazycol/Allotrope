@@ -308,6 +308,7 @@ pub async fn run_tls(
     ws_path: String,
     exit_l3: Option<Arc<ExitL3>>,
     authenticator: Option<SharedAuthenticator>,
+    http_handler: Option<atp_carriers::HttpHandler>,
 ) -> Result<()> {
     let identity = load_or_generate_identity(seed);
     let pubkey = identity.public_bytes();
@@ -329,6 +330,7 @@ pub async fn run_tls(
         key_path: key,
         ws_path: ws_path.clone(),
         handshake_timeout: Duration::from_secs(10),
+        http_handler,
     };
     let mut listener = TlsWsListener::bind(opts)
         .await

@@ -40,6 +40,10 @@ struct HelperResponse: Decodable {
     let quota_bytes: UInt64?
     let expires_at: UInt64?
     let max_devices: Int?
+    let key: String?
+    let used_bytes: Int64?
+    let active_leases: Int64?
+    let sub_status: String?
     let status: HelperStatus?
 }
 
@@ -72,7 +76,7 @@ enum HelperClient {
         try request(["cmd": "describe", "key": key], timeout: 3)
     }
 
-    static func connect(key: String, carrier: String?, server: String?) throws -> HelperResponse {
+    static func connect(key: String, carrier: String?, server: String?, device: String? = nil) throws -> HelperResponse {
         var payload: [String: Any] = ["cmd": "connect", "key": key]
         if let carrier = carrier, !carrier.isEmpty {
             payload["carrier"] = carrier
@@ -80,7 +84,18 @@ enum HelperClient {
         if let server = server, !server.isEmpty {
             payload["server"] = server
         }
+        if let device = device, !device.isEmpty {
+            payload["device"] = device
+        }
         return try request(payload, timeout: 8)
+    }
+
+    static func fetchSubscription(url: String, device: String? = nil) throws -> HelperResponse {
+        var payload: [String: Any] = ["cmd": "fetch_subscription", "url": url]
+        if let device = device, !device.isEmpty {
+            payload["device"] = device
+        }
+        return try request(payload, timeout: 16)
     }
 
     static func pingServers(key: String, carrier: String?) throws -> HelperResponse {

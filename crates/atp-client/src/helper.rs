@@ -32,6 +32,12 @@ struct Request {
     /// Server display name, or `auto` / empty to pick the lowest-ping server.
     #[serde(default)]
     server: Option<String>,
+    /// Subscription URL for `fetch_subscription`.
+    #[serde(default)]
+    url: Option<String>,
+    /// Human-readable device label shown in the central panel.
+    #[serde(default)]
+    device: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +91,14 @@ struct Response {
     expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_devices: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_leases: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub_status: Option<String>,
     status: StatusSnapshot,
 }
 
@@ -130,6 +144,10 @@ impl Shared {
             quota_bytes: meta.quota_bytes,
             expires_at: meta.expires_at,
             max_devices: meta.max_devices,
+            key: None,
+            used_bytes: None,
+            active_leases: None,
+            sub_status: None,
             status: self.status.snapshot(),
         }
     }
@@ -203,6 +221,7 @@ async fn handle_connection(stream: UnixStream, shared: Arc<Shared>) -> Result<()
     let resp = match req.cmd.as_str() {
         "status" => shared.response(true, None),
         "describe" => handle_describe(&shared, &req),
+        "fetch_subscription" => handle_fetch_subscription(&shared, &req).await,
         "connect" => handle_connect(&shared, req).await,
         "ping_servers" => handle_ping_servers(&shared, req).await,
         "disconnect" => handle_disconnect(&shared).await,
@@ -226,6 +245,40 @@ fn handle_describe(shared: &Arc<Shared>, req: &Request) -> Response {
     shared.remember_profile(&profile);
     let servers = server_infos(&profile);
     shared.response_full(true, None, Some(servers), None)
+}
+
+async fn handle_fetch_subscription(shared: &Arc<Shared>, req: &Request) -> Response {
+    let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+        return shared.response(false, Some("missing subscription URL".to_string()));
+    };
+    match crate::subscription::fetch_subscription(url).await {
+        Ok(data) => {
+            let mut resp = shared.response(true, None);
+            resp.key = Some(data.key);
+            if !data.user.is_empty() {
+                resp.user = Some(data.user);
+            }
+            resp.quota_bytes = data.quota_bytes.map(|v| v.max(0) as u64);
+            resp.expires_at = data.expires_at.map(|v| v.max(0) as u64);
+            resp.max_devices = Some(data.max_devices.max(1).min(u16::MAX as i64) as u16);
+            resp.used_bytes = Some(data.used_bytes);
+            resp.active_leases = Some(data.active_leases);
+            resp.sub_status = Some(data.sub_status);
+            if !data.servers.is_empty() {
+                resp.servers = Some(
+                    data.servers
+                        .into_iter()
+                        .map(|s| ServerInfo {
+                            name: s.name,
+                            host: s.host,
+                        })
+                        .collect(),
+                );
+            }
+            resp
+        }
+        Err(e) => shared.response(false, Some(e)),
+    }
 }
 
 async fn handle_ping_servers(shared: &Arc<Shared>, req: Request) -> Response {
@@ -300,6 +353,11 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
         shared.status.set_message("Выбор сервера…");
     }
 
+    let device = req
+        .device
+        .clone()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty());
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let status = shared.status.clone();
     let shared_weak = Arc::downgrade(shared);
@@ -336,7 +394,7 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
                 status.set_disconnected();
                 break Ok(());
             }
-            let plan = match l3_plan_with_failover(
+            let mut plan = match l3_plan_with_failover(
                 &profile,
                 &endpoint.server,
                 Some(&endpoint.carrier),
@@ -355,6 +413,12 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
                     break Err(e);
                 }
             };
+            for opts in std::iter::once(&mut plan.primary)
+                .chain(plan.failovers.iter_mut())
+                .chain(plan.protocol_alternates.iter_mut())
+            {
+                opts.device = device.clone();
+            }
             if *cancel_rx.borrow() {
                 status.set_disconnected();
                 break Ok(());

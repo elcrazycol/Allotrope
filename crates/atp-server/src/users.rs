@@ -79,6 +79,17 @@ pub struct PanelKey {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct LeaseInfo {
+    pub lease_id: String,
+    pub key_id: String,
+    pub device: Option<String>,
+    pub ip: String,
+    pub carrier: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct PanelUser {
     pub id: i64,
     pub name: String,
@@ -90,6 +101,7 @@ pub struct PanelUser {
     pub created_at: i64,
     pub keys: Vec<PanelKey>,
     pub active_leases: i64,
+    pub devices: Vec<LeaseInfo>,
     pub full_key: Option<String>,
     pub token_key_id: Option<String>,
 }
@@ -161,6 +173,20 @@ impl AuthService {
         };
         if !has_external_id {
             conn.execute("ALTER TABLE users ADD COLUMN external_id TEXT", [])?;
+        }
+        let has_lease_device = {
+            let mut stmt = conn.prepare("PRAGMA table_info(leases)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for c in cols {
+                if c? == "device" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_lease_device {
+            conn.execute("ALTER TABLE leases ADD COLUMN device TEXT", [])?;
         }
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_external_id ON users(external_id) WHERE external_id IS NOT NULL",
@@ -282,6 +308,22 @@ impl AuthService {
                 params![id, now - LEASE_STALE_SECS],
                 |r| r.get(0),
             )?;
+            let mut lstmt = conn.prepare(
+                "SELECT lease_id, key_id, device, ip, carrier, created_at, updated_at FROM leases WHERE user_id = ?1 AND updated_at >= ?2 ORDER BY updated_at DESC",
+            )?;
+            let devices: Vec<LeaseInfo> = lstmt
+                .query_map(params![id, now - LEASE_STALE_SECS], |r| {
+                    Ok(LeaseInfo {
+                        lease_id: r.get(0)?,
+                        key_id: r.get(1)?,
+                        device: r.get(2)?,
+                        ip: r.get(3)?,
+                        carrier: r.get(4)?,
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             users.push(PanelUser {
                 id,
                 name,
@@ -293,6 +335,7 @@ impl AuthService {
                 created_at,
                 keys,
                 active_leases,
+                devices,
                 full_key: None,
                 token_key_id: None,
             });
@@ -463,6 +506,67 @@ impl AuthService {
         let conn = self.lock_db();
         let n = conn.execute("DELETE FROM leases WHERE user_id = ?1", params![user_id])?;
         Ok(n)
+    }
+
+    /// Kick one active session/device of a specific user.
+    pub fn kick_lease_for_user(&self, user_id: i64, lease_id: &str) -> Result<bool> {
+        let conn = self.lock_db();
+        let n = conn.execute(
+            "DELETE FROM leases WHERE user_id = ?1 AND lease_id = ?2",
+            params![user_id, lease_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Kick one active session by lease id (used by central panel devices).
+    pub fn kick_lease_any(&self, lease_id: &str) -> Result<bool> {
+        let conn = self.lock_db();
+        let n = conn.execute("DELETE FROM leases WHERE lease_id = ?1", params![lease_id])?;
+        Ok(n > 0)
+    }
+
+    pub fn set_lease_device(&self, lease_id: &str, device: &str) -> Result<()> {
+        let clean: String = device.trim().chars().take(120).collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_db();
+        conn.execute(
+            "UPDATE leases SET device = ?1 WHERE lease_id = ?2",
+            params![clean, lease_id],
+        )?;
+        Ok(())
+    }
+
+    /// Active leases for all central-managed users, keyed by external_id.
+    pub fn external_leases(&self) -> Result<Vec<(String, LeaseInfo)>> {
+        let conn = self.lock_db();
+        let now = now_unix();
+        let mut stmt = conn.prepare(
+            "SELECT u.external_id, l.lease_id, l.key_id, l.device, l.ip, l.carrier, l.created_at, l.updated_at
+             FROM leases l JOIN users u ON u.id = l.user_id
+             WHERE u.external_id IS NOT NULL AND l.updated_at >= ?1
+             ORDER BY l.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![now - LEASE_STALE_SECS], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                LeaseInfo {
+                    lease_id: r.get(1)?,
+                    key_id: r.get(2)?,
+                    device: r.get(3)?,
+                    ip: r.get(4)?,
+                    carrier: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn delete_user(&self, user_id: i64) -> Result<()> {
@@ -870,6 +974,10 @@ impl Authenticator for AuthService {
         let conn = self.lock_db();
         let _ = conn.execute("DELETE FROM leases WHERE lease_id = ?1", params![lease_id]);
     }
+
+    fn set_device(&self, lease_id: &str, device: &str) {
+        let _ = self.set_lease_device(lease_id, device);
+    }
 }
 
 #[cfg(test)]
@@ -912,6 +1020,13 @@ mod tests {
             .authorize(&token, Some(Ipv4Addr::new(10, 7, 0, 10)))
             .unwrap();
         assert_eq!(grant2.assigned_ip, Ipv4Addr::new(10, 7, 0, 10));
+        svc.set_lease_device(&grant2.lease_id, "Test Phone")
+            .unwrap();
+        let user = svc.get_user(uid).unwrap();
+        assert!(user
+            .devices
+            .iter()
+            .any(|d| d.device.as_deref() == Some("Test Phone")));
         assert_eq!(svc.refresh(&grant2.lease_id, 600), AuthDecision::Continue);
         // 600 + 600 > 1000 -> quota kick
         assert!(matches!(

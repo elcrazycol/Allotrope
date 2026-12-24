@@ -24,6 +24,7 @@ use atp_node::node::{
     bridge_tcp_stream, L3FecConfig, Node, NodeConfig, NodeEvent, NodeHandle, NodeRole,
 };
 use atp_node::proxy_proto;
+use atp_node::proxy_proto::{encode_ctrl, CtrlMsg};
 use atp_node::tun::TunDevice;
 pub use atp_profile::CarrierArgs;
 use atp_profile::{Profile, ServerProfile};
@@ -107,6 +108,8 @@ pub struct ConnectAuth {
     pub token: String,
     /// Tunnel IP requested on reconnect (None for a fresh session).
     pub requested_ip: Option<Ipv4Addr>,
+    /// Human-readable device label shown in the central panel.
+    pub device: Option<String>,
 }
 
 pub struct Conn {
@@ -172,6 +175,14 @@ async fn authenticate_conn(
             match event {
                 Inbound::AuthOk(payload) => {
                     let ok = AuthOk::decode(&payload).map_err(|e| anyhow!(e))?;
+                    if let Some(device) = auth.device.as_deref().map(str::trim) {
+                        if !device.is_empty() {
+                            let clean: String = device.chars().take(120).collect();
+                            let ctrl = encode_ctrl(&CtrlMsg::DeviceInfo { name: clean });
+                            let frame = session.seal_control(&ctrl)?;
+                            let _ = carrier.send(KIND_FRAME, &frame).await;
+                        }
+                    }
                     return Ok((ok.assigned_ip, ok.peer_ip));
                 }
                 Inbound::AuthFail(payload) => {
@@ -290,6 +301,7 @@ struct ReconnectTarget {
     /// Install a host bypass route before dialing (desktop TUN clients).
     configure_bypass: bool,
     auth_token: Option<String>,
+    device: Option<String>,
     local_ip: Ipv4Addr,
 }
 
@@ -307,6 +319,7 @@ fn reconnect_target_from_l3(
         status,
         configure_bypass: opts.configure,
         auth_token: opts.auth_token.clone(),
+        device: opts.device.clone(),
         local_ip: opts.local_ip,
     }
 }
@@ -383,6 +396,7 @@ async fn reconnect_once(
                     let auth = ConnectAuth {
                         token: token.clone(),
                         requested_ip: Some(requested_ip),
+                        device: target.device.clone(),
                     };
                     let (ip, _peer) =
                         authenticate_conn(carrier.as_mut(), &mut session, &auth).await?;
@@ -421,6 +435,7 @@ async fn reconnect_once(
         let auth = ConnectAuth {
             token: token.clone(),
             requested_ip: Some(requested_ip),
+            device: target.device.clone(),
         };
         let (ip, _peer) = authenticate_conn(carrier.as_mut(), &mut session, &auth).await?;
         assigned_ip = Some(ip);
@@ -988,6 +1003,7 @@ pub async fn run_socks(
                 status: None,
                 configure_bypass: false,
                 auth_token: None,
+                device: None,
                 local_ip: Ipv4Addr::UNSPECIFIED,
             },
             Vec::new(),
@@ -1453,6 +1469,8 @@ pub struct L3Options {
     pub l3_fec: Option<L3FecConfig>,
     /// Per-user key token (profile v3 auth.token); None = owner/legacy key.
     pub auth_token: Option<String>,
+    /// Human-readable device label shown in the central panel.
+    pub device: Option<String>,
 }
 
 /// Build [`L3Options`] for one chosen server of a subscription (DNS resolve included).
@@ -1502,6 +1520,7 @@ pub async fn l3_options_for_server(
         verbose,
         l3_fec,
         auth_token: server.auth_token().map(str::to_string),
+        device: None,
     })
 }
 
@@ -1743,6 +1762,7 @@ async fn run_l3_internal(
             let auth = candidate.auth_token.as_ref().map(|token| ConnectAuth {
                 token: token.clone(),
                 requested_ip: None,
+                device: candidate.device.clone(),
             });
             let attempt = tokio::time::timeout(
                 Duration::from_secs(6),
@@ -2134,6 +2154,7 @@ pub async fn run_tun(
         verbose,
         l3_fec,
         auth_token: None,
+        device: None,
     };
     run_l3(dev, &options, None, Arc::new(ClientStatus::new())).await
 }

@@ -252,6 +252,9 @@ struct ServerArgs {
     /// File where the agent token is stored/read (chmod 600).
     #[arg(long, default_value = "/etc/allotrope/agent.token")]
     agent_token_file: PathBuf,
+    /// Public base URL for live subscription links (default: https://<template host>).
+    #[arg(long)]
+    subscription_base_url: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -437,6 +440,7 @@ async fn main() -> Result<()> {
                 None
             };
 
+            let mut central_store: Option<Arc<atp_server::central::CentralStore>> = None;
             let authenticator: Option<atp_node::auth::SharedAuthenticator> =
                 if let Some(db_path) = args.users_db.as_deref() {
                     if carrier == "udp" {
@@ -482,12 +486,14 @@ async fn main() -> Result<()> {
                                 central_db,
                                 auth.clone(),
                                 template.clone(),
+                                args.subscription_base_url.clone(),
                             )?;
                             store.spawn_sync_loop();
                             Some(store)
                         } else {
                             None
                         };
+                        central_store = central.clone();
                         atp_server::panel::spawn_panel(
                             bind,
                             args.panel_token.clone(),
@@ -509,6 +515,7 @@ async fn main() -> Result<()> {
                             template,
                             agent_cert,
                             agent_key,
+                            central_store.clone(),
                         )?;
                     }
                     Some(auth)
@@ -531,6 +538,12 @@ async fn main() -> Result<()> {
                     let key = args
                         .key
                         .ok_or_else(|| anyhow!("--key <key.pem> is required for --carrier tls"))?;
+                    let http_handler: Option<atp_carriers::HttpHandler> =
+                        central_store.clone().map(|store| {
+                            Arc::new(move |method: &str, path: &str| {
+                                atp_server::panel::subscription_http_response(&store, method, path)
+                            }) as atp_carriers::HttpHandler
+                        });
                     server::run_tls(
                         &args.bind,
                         seed,
@@ -540,6 +553,7 @@ async fn main() -> Result<()> {
                         args.ws_path.clone(),
                         exit_l3,
                         authenticator,
+                        http_handler,
                     )
                     .await
                 }
