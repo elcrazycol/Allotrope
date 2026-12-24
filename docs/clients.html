@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Клиенты Allotrope — Android и macOS</title>
+<meta name="description" content="Как установить и настроить клиенты Allotrope для Android и macOS: ключ подписки, переключатель, пинг по нажатию, виджет 1×1, меню-бар.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Установка сервера</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs-layout">
+  <aside class="sidebar">
+    <div class="title">Клиенты</div>
+    <a href="#key">Ключ подписки</a>
+    <a href="#android">Android</a>
+    <a href="#android-start">Первый запуск</a>
+    <a href="#android-main">Главный экран</a>
+    <a href="#ping">Пинг по нажатию</a>
+    <a href="#widget">Виджет 1×1</a>
+    <a href="#macos">macOS</a>
+    <a href="#release">Скачать</a>
+    <div class="sep"></div>
+    <a href="server.html">← Установка сервера</a>
+    <a href="troubleshooting.html">Если что-то не работает →</a>
+  </aside>
+
+  <article class="article">
+    <h1>Клиенты</h1>
+    <p class="article-lead">Оба клиента максимально минималистичны: один переключатель, статус, пинг по нажатию и настройки. Никаких лишних экранов и фоновых пингов.</p>
+
+    <h2 id="key">Ключ подписки <code>ATP1-…</code></h2>
+    <p>Сервер после установки печатает ключ подписки и сохраняет его в <code>/etc/allotrope/subscription.txt</code>. Это одна длинная строка, начинающаяся с <code>ATP1-</code>:</p>
+    <div class="code-wrap"><pre class="no-copy"><code>ATP1-eyJ2IjoxLCJuYW1lIjoiTXkgc2VydmVyIiwiaG9zdCI6InN0YXR1cy5leGFtcGxlLmNvbSIs...</code></pre></div>
+    <p>Внутри зашиты адрес и порт сервера, публичный ключ Ed25519, параметры TLS/WS и Media-носителей, адреса туннеля и FEC. Ключ не содержит приватных данных, но даёт доступ к вашему VPN — не публикуйте его в открытом виде.</p>
+    <p>Скопировать ключ на сервере ещё раз:</p>
+    <div class="code-wrap"><pre><code>sudo cat /etc/allotrope/subscription.txt</code></pre></div>
+    <div class="note"><b>Как перенести ключ на телефон:</b> проще всего скопировать строку на компьютере и отправить себе в «Избранное» Telegram/Saved Messages, затем скопировать её на телефоне. В Android-клиенте есть кнопка буфера обмена — вставлять вручную не обязательно.</div>
+
+    <h2 id="android">Android</h2>
+    <p>Клиент — обычный <code>VpnService</code> без root. Поддерживает оба носителя (TLS/WS и Media), DNS <code>1.1.1.1</code>, защиту от утечки IPv6, переподключение и виджет 1×1.</p>
+    <p><a class="btn btn-primary" href="https://github.com/elcrazycol/Allotrope/releases/latest/download/allotrope-android.apk">Скачать APK ↗</a> <span style="color:var(--muted);font-size:13px;margin-left:8px">Android 8.0+ (API 26), arm64-v8a</span></p>
+    <p>Откройте скачанный APK на телефоне и разрешите установку из неизвестных источников. Если используете <code>adb</code>:</p>
+    <div class="code-wrap"><pre><code>adb install -r allotrope-android.apk</code></pre></div>
+
+    <h3 id="android-start">Первый запуск</h3>
+    <div class="phone-grid">
+      <figure class="figure"><img src="img/phone-splash.png" alt="Сплэш Allotrope"><figcaption>Белый сплэш с логотипом</figcaption></figure>
+      <figure class="figure"><img src="img/phone-setup.png" alt="Экран ключа подписки"><figcaption>Вставьте ключ и сохраните</figcaption></figure>
+      <figure class="figure"><img src="img/phone-settings.png" alt="Настройки протокола"><figcaption>При желании выберите протокол</figcaption></figure>
+      <figure class="figure"><img src="img/phone-main.png" alt="Главный экран"><figcaption>Всё готово к подключению</figcaption></figure>
+    </div>
+    <ol>
+      <li>Вставьте ключ <code>ATP1-…</code> в поле. Справа — кнопка буфера обмена: нажмите её, если ключ уже скопирован в телефон.</li>
+      <li>Протокол можно оставить <b>«Как в ключе»</b> (по умолчанию TLS/WS), либо принудительно выбрать <b>TLS</b> или <b>Media</b>. Выбор применяется при следующем подключении.</li>
+      <li>Нажмите <b>«Сохранить»</b>. Ключ и выбор протокола сохранятся в приложении.</li>
+      <li>На главном экране нажмите на большой переключатель. Android один раз спросит разрешение на создание VPN-подключения — нажмите <b>OK</b>.</li>
+    </ol>
+
+    <h3 id="android-main">Главный экран и статус</h3>
+    <p>На главном экране нет ничего лишнего: переключатель, статус, пинг и «Настройки».</p>
+    <div class="phone-grid">
+      <figure class="figure"><img src="img/phone-connected.png" alt="Подключено и пинг"><figcaption>Подключено · пинг по нажатию</figcaption></figure>
+      <figure class="figure"><img src="img/phone-main.png" alt="Отключено"><figcaption>Отключено</figcaption></figure>
+    </div>
+    <p>Статусы: <span class="pill blue">Подключение…</span> → <span class="pill">Подключено</span>. При обрыве связи клиент сам переподключается (0-RTT resume) и показывает «Переподключение…». Если <code>VpnService</code> вернул ошибку, она покажется текстом под статусом.</p>
+
+    <h3 id="ping">Пинг по нажатию</h3>
+    <p>Пинг не стучит в фоне и не тратит батарею: после подключения под статусом видно <code>Пинг — нажми</code>. Нажмите на эту надпись — клиент отправит один зашифрованный ATP <code>PING</code>, сервер ответит <code>PONG</code>, и покажется RTT (например, <code>Пинг 48 мс</code>). Нажали ещё раз — измерили ещё раз.</p>
+    <div class="note green"><b>Это честный RTT до сервера через сам туннель,</b> а не TCP-хендшейк и не ICMP: кадр шифруется ключами сессии и обрабатывается Node на сервере. Поэтому цифра совпадает с реальной задержкой туннеля.</div>
+
+    <h3 id="widget">Виджет 1×1 на домашний экран</h3>
+    <p>Долгое нажатие на свободное место рабочего стола → <b>Виджеты</b> → <b>Allotrope</b> → перетащите виджет 1×1 на экран.</p>
+    <div class="figure-row">
+      <figure class="figure"><img src="img/widget-off.png" alt="Виджет выключен: серый логотип"><figcaption>Выключено — серый логотип</figcaption></figure>
+      <figure class="figure"><img src="img/widget-on.png" alt="Виджет включен: цветной логотип"><figcaption>Подключено — цветной логотип</figcaption></figure>
+    </div>
+    <ul>
+      <li><b>Тап по виджету</b> включает VPN; повторный тап — выключает.</li>
+      <li>Приложение при этом <b>не открывается</b>: тап идёт напрямую в foreground-service, без Activity, сплэша и переключения задач.</li>
+      <li>Виджет обновляется сам: серый логотип, пока туннель выключен, и цветной, когда подключено (в том числе если включили VPN из приложения).</li>
+      <li>Если ключ ещё не сохранён или Android ещё ни разу не выдавал согласие VPN, первый тап откроет приложение — это однократный сценарий первого запуска.</li>
+    </ul>
+
+    <h2 id="macos">macOS</h2>
+    <p>macOS-клиент живёт только в строке меню. При первом запуске — окно с полем «Ключ подписки», дальше — иконка-логотип в menu bar и маленький поповер.</p>
+    <div class="figure-row">
+      <figure class="figure"><img src="img/mac-popover.png" alt="macOS поповер"><figcaption>Клик по иконке: переключатель, статус, настройки, выход</figcaption></figure>
+      <figure class="figure"><img src="img/app-icon.png" alt="Иконка приложения" style="max-width:220px;margin:28px auto"><figcaption>Иконка приложения</figcaption></figure>
+    </div>
+    <p>Скачайте готовую сборку из Releases или соберите локально:</p>
+    <div class="code-wrap"><pre><code># вариант 1: готовая сборка
+# https://github.com/elcrazycol/Allotrope/releases/latest/download/Allotrope-macOS.zip
+
+# вариант 2: собрать из исходников (нужен Rust и Command Line Tools)
+git clone https://github.com/elcrazycol/Allotrope.git
+cd Allotrope/clients/macos
+./build.sh
+open build/Allotrope.app</code></pre></div>
+    <ol>
+      <li>Вставьте ключ подписки <code>ATP1-…</code> в поле и нажмите «Сохранить».</li>
+      <li>Кликните по иконке логотипа в строке меню → переключатель.</li>
+      <li>При первом подключении macOS попросит пароль администратора — установится привилегированный helper (launchd-демон), который поднимает <code>utun</code>, маршруты и DNS. Больше пароль не понадобится.</li>
+      <li>При подключении helper временно ставит DNS <code>1.1.1.1</code> и выключает IPv6 (чтобы трафик не утекал мимо IPv4-туннеля), а при отключении восстанавливает настройки.</li>
+      <li>В «Настройках…» можно выбрать протокол: «Как в ключе», TLS/WebSocket или Media (UDP).</li>
+    </ol>
+    <p>Сборка подписана ad-hoc (не Developer ID). Если macOS ругается при запуске скачанного архива: правый клик по <code>Allotrope.app</code> → «Открыть», либо <code>xattr -dr com.apple.quarantine Allotrope.app</code>.</p>
+
+    <h2 id="release">Скачать</h2>
+    <ul>
+      <li><a href="https://github.com/elcrazycol/Allotrope/releases/latest/download/allotrope-android.apk">allotrope-android.apk</a> — Android-клиент (arm64-v8a, Android 8+)</li>
+      <li><a href="https://github.com/elcrazycol/Allotrope/releases/latest/download/Allotrope-macOS.zip">Allotrope-macOS.zip</a> — macOS menu-bar клиент (Apple Silicon)</li>
+      <li><a href="https://github.com/elcrazycol/Allotrope/releases/latest/download/atp-linux-x86_64">atp-linux-x86_64</a> — бинарник сервера/CLI для Linux x86_64 (его же скачивает установщик)</li>
+      <li><a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Все релизы на GitHub →</a></li>
+    </ul>
+    <div class="note"><b>Несколько серверов в одном ключе</b> (автовыбор лучшего по пингу и ручной выбор) — следующий этап развития. Сейчас один ключ <code>ATP1-…</code> описывает один сервер; поле <code>name</code> уже заложено в формат ключа.</div>
+
+    <p style="margin-top:34px"><a class="btn btn-ghost" href="server.html">← Как установить сервер</a> <a class="btn btn-ghost" href="troubleshooting.html">Решение проблем →</a></p>
+  </article>
+</div>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Установка</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>

@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Установка сервера Allotrope — пошаговая инструкция</title>
+<meta name="description" content="Как поднять собственный сервер Allotrope на Debian/Ubuntu VPS одной командой: требования, домен, установка, ключ подписки, проверка и обновление.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Установка сервера</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs-layout">
+  <aside class="sidebar">
+    <div class="title">Установка сервера</div>
+    <a href="#requirements">1. Что понадобится</a>
+    <a href="#domain">2. Домен и DNS</a>
+    <a href="#vps">3. Доступ к серверу</a>
+    <a href="#install">4. Одна команда</a>
+    <a href="#key">5. Ключ подписки</a>
+    <a href="#check">6. Проверка</a>
+    <a href="#ops">7. Обновление и логи</a>
+    <a href="#security">8. Безопасность</a>
+    <div class="sep"></div>
+    <a href="clients.html">Настройка клиентов →</a>
+    <a href="troubleshooting.html">Если что-то не работает →</a>
+  </aside>
+
+  <article class="article">
+    <h1>Установка своего сервера</h1>
+    <p class="article-lead">Полный путь от пустого VPS до ключа подписки <code>ATP1-…</code>. Займёт ~10 минут (из них большая часть — ожидание сертификата или сборки). Руками на сервере делать почти нечего: всё делает один скрипт.</p>
+
+    <div class="note green"><b>Коротко:</b> арендуйте KVM VPS → направьте A-запись домена на его IP → откройте порты 443/tcp, 443/udp, 80/tcp → выполните одну команду из шага 4 → скопируйте ключ подписки.</div>
+
+    <h2 id="requirements">1. Что понадобится</h2>
+    <table>
+      <thead><tr><th>Параметр</th><th>Рекомендация</th><th>Почему</th></tr></thead>
+      <tbody>
+        <tr><td>VPS</td><td><b>KVM</b> (не OpenVZ/LXC)</td><td>Нужны <code>/dev/net/tun</code> и <code>CAP_NET_ADMIN</code> для exit-TUN и NAT.</td></tr>
+        <tr><td>ОС</td><td>Debian 12/13 или Ubuntu 22.04/24.04</td><td>Установщик использует <code>apt</code> и <code>systemd</code>. Архитектура x86_64 ставится с готового бинарника; ARM64 собирается из исходников.</td></tr>
+        <tr><td>Ресурсы</td><td>1 vCPU / 1 ГБ RAM / 10 ГБ диска</td><td>Этого достаточно для личного использования. Если RAM 1 ГБ — установщик сам создаст 2 ГБ swap для сборки.</td></tr>
+        <tr><td>Порты</td><td><b>TCP 443</b>, <b>UDP 443</b>, <b>TCP 80</b> (для сертификата)</td><td>443/tcp — TLS/WS, 443/udp — Media; 80/tcp нужен Let's Encrypt для выпуска и автопродления.</td></tr>
+        <tr><td>Домен</td><td>желателен (например, <code>status.example.com</code>)</td><td>Даёт настоящий HTTPS-сертификат для TLS/WS и decoy-сайта. Без домена можно поставить только Media-режим (UDP/443).</td></tr>
+        <tr><td>Локация</td><td>EU (Нидерланды, Финляндия, Германия и т.п.)</td><td>Ближе к РФ по RTT; провайдер не должен блокировать собственные IP.</td></tr>
+      </tbody>
+    </table>
+    <div class="note yellow"><b>Важно:</b> порты открываются в двух местах — в панели вашего хостинга (cloud firewall / security group) <b>и</b>, если включён, в локальном фаерволе (<code>ufw</code> установщик откроет сам). Если хостинг не пропускает 443/tcp или 443/udp — ничего не заработает.</div>
+
+    <h2 id="domain">2. Домен и DNS</h2>
+    <p>Домен нужен именно как «легенда» для TLS-носителя и для Let's Encrypt. Никакого веб-сервера/панели на него ставить не надо: сертификат выпускается в режиме <code>standalone</code> на время проверки, а на 443 порту работает сам Allotrope с decoy-сайтом.</p>
+    <ol>
+      <li>В панели домена создайте запись типа <b>A</b>: имя <code>status</code> (или любое) → IP вашего VPS. TTL можно оставить по умолчанию.</li>
+      <li>Если используете <b>Cloudflare</b> — включите «DNS only» (серое облако). Оранжевое облако (proxy) не даст пройти HTTP-01 проверке и не подойдёт для TLS-носителя.</li>
+      <li>Проверьте, что запись уже обновилась (может занять от минуты до пары часов):</li>
+    </ol>
+    <div class="code-wrap"><pre><code>dig +short status.example.com
+# должно вывести IP вашего VPS, например:
+# 203.0.113.42</code></pre></div>
+    <figure class="figure"><img src="img/dns.svg" alt="A-запись домена указывает на IP VPS"><figcaption>Домен должен указывать A-записью на IP сервера. Установщик сам проверит это перед выпуском сертификата.</figcaption></figure>
+    <p>Домена нет? Это не блокер: на шаге 4 оставьте поле домена пустым (или добавьте <code>--no-tls</code>) — установится только <b>Media</b>-носитель (UDP/443, DTLS-SRTP). Для него домен не нужен.</p>
+
+    <h2 id="vps">3. Доступ к серверу</h2>
+    <p>После создания VPS хостинг покажет IP-адрес и пароль (или SSH-ключ) для <code>root</code>. Подключитесь к серверу из терминала (macOS/Linux) или PowerShell/Windows Terminal:</p>
+    <div class="code-wrap"><pre><code>ssh root@203.0.113.42</code></pre></div>
+    <p>Проверьте, что вы на месте (имя ОС и наличие TUN):</p>
+    <div class="code-wrap"><pre><code>cat /etc/os-release | grep PRETTY_NAME
+ls -l /dev/net/tun</code></pre></div>
+    <p>Первый вывод должен показать Debian/Ubuntu, второй — устройство <code>/dev/net/tun</code>. Если его нет, скорее всего вы взяли OpenVZ/LXC — нужен KVM.</p>
+
+    <h2 id="install">4. Одна команда</h2>
+    <p>Скопируйте и выполните под root на сервере:</p>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash</code></pre></div>
+    <p>Скрипт задаст три вопроса:</p>
+    <table>
+      <thead><tr><th>Вопрос</th><th>Что ввести</th></tr></thead>
+      <tbody>
+        <tr><td>Domain</td><td><code>status.example.com</code> (ваш домен с A-записью). Оставьте пустым для Media-only установки.</td></tr>
+        <tr><td>Email for Let's Encrypt notices</td><td>Ваш email (можно принять значение по умолчанию <code>admin@ваш-домен</code>).</td></tr>
+        <tr><td>Server name</td><td>Название сервера для списка в клиентах, например <code>My server</code> или <code>Allotrope</code>.</td></tr>
+      </tbody>
+    </table>
+    <figure class="figure"><img src="img/terminal-install.svg" alt="Пример вывода установщика"><figcaption>Установщик сам ставит пакеты, бинарник, сертификат, systemd-службы и NAT, а затем печатает ключ подписки.</figcaption></figure>
+    <h3>Что именно делает скрипт</h3>
+    <ol>
+      <li>Проверяет Debian/Ubuntu, root, systemd и <code>/dev/net/tun</code>, сверяет DNS домена с публичным IP сервера.</li>
+      <li>Ставит пакеты: <code>curl ca-certificates iproute2 iptables openssl certbot</code>.</li>
+      <li>Скачивает готовый бинарник <code>atp-linux-x86_64</code> из GitHub Releases. Если его нет или архитектура другая (ARM) — ставит Rust, при необходимости создаёт 2 ГБ swap и собирает <code>atp</code> из исходников.</li>
+      <li>Создаёт/сохраняет идентичность сервера в <code>/etc/allotrope/key.txt</code> (seed — секрет, pubkey — для клиентов).</li>
+      <li>Выпускает сертификат Let's Encrypt на домен (certbot standalone, порт 80) и добавляет deploy-hook, который перезапускает <code>atp-tls</code> при продлении.</li>
+      <li>Настраивает NAT: <code>net.ipv4.ip_forward=1</code>, MASQUERADE и MSS-clamp для подсетей <code>10.7.0.0/24</code> (TLS) и <code>10.8.0.0/24</code> (Media), сервис <code>atp-nat.service</code>.</li>
+      <li>Создаёт systemd-службы <code>atp-nat</code>, <code>atp-media</code> (UDP/443, DTLS-SRTP, voice-шейпинг) и <code>atp-tls</code> (TCP/443, TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics»).</li>
+      <li>Генерирует ключ подписки <code>ATP1-…</code>, сохраняет его в <code>/etc/allotrope/subscription.txt</code> и печатает в консоль.</li>
+    </ol>
+    <div class="note"><b>Без интерактивных вопросов</b> (например, для скриптов или повторной установки):</div>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash -s -- \
+  --domain status.example.com \
+  --email you@example.com \
+  --name "My server" \
+  --yes</code></pre></div>
+    <p>Только Media (без домена и без certbot):</p>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash -s -- --no-tls --name "My server" --yes</code></pre></div>
+    <div class="note yellow">Если домен ещё не успел разрезолвиться, установщик остановится и попросит подождать (или <code>--force-dns</code>, если вы уверены). Для Cloudflare proxy сертификат не выпустится — выключите proxy («DNS only»).</div>
+
+    <h2 id="key">5. Ключ подписки</h2>
+    <p>В конце установки вы увидите примерно такой вывод:</p>
+    <div class="code-wrap"><pre class="no-copy"><code>============================================================
+  Allotrope server is ready!
+============================================================
+  Name:     My server
+  Address:  status.example.com
+  Carriers: TLS/WS TCP 443 + Media UDP 443
+  Public key: 9f3c1a8e...c2e7b4d
+
+  Subscription key (paste it into the Android/macOS client):
+
+ATP1-eyJ2IjoxLCJuYW1lIjoi...
+
+  Saved to: /etc/allotrope/subscription.txt
+  Show again:  sudo cat /etc/allotrope/subscription.txt</code></pre></div>
+    <p>Ключ <code>ATP1-…</code> — это компактная base64url-строка, внутри которой адрес сервера, публичный ключ Ed25519, параметры TLS/WS и Media, адреса туннеля и FEC. Его <b>не нужно хранить в секрете</b> (там нет seed/приватного ключа), но и публиковать без надобности не стоит — любой с ключом сможет пользоваться вашим сервером.</p>
+    <p>Показать ключ позже:</p>
+    <div class="code-wrap"><pre><code>sudo cat /etc/allotrope/subscription.txt</code></pre></div>
+    <p>Дальше: <a href="clients.html">откройте страницу клиентов</a>, установите APK/приложение и вставьте ключ. По умолчанию ключ использует TLS/WS; в настройках Android-клиента можно переключить протокол на Media.</p>
+
+    <h2 id="check">6. Проверка</h2>
+    <p>Все три службы должны быть активны:</p>
+    <div class="code-wrap"><pre><code>systemctl is-active atp-nat atp-media atp-tls
+# active
+# active
+# active</code></pre></div>
+    <p>Порты слушаются:</p>
+    <div class="code-wrap"><pre><code>ss -lntup | grep ':443'
+# tcp 0.0.0.0:443 atp
+# udp 0.0.0.0:443 atp</code></pre></div>
+    <p>Decoy-сайт отвечает на домене (проверка с локального сервера, без выхода наружу):</p>
+    <div class="code-wrap"><pre><code>curl -fsS --resolve status.example.com:443:127.0.0.1 https://status.example.com/ | grep -o '&lt;title&gt;[^&lt;]*&lt;/title&gt;'
+# &lt;title&gt;Kestrel Metrics — Status&lt;/title&gt;</code></pre></div>
+    <p>И снаружи (с вашего компьютера):</p>
+    <div class="code-wrap"><pre><code>curl -sS https://status.example.com/ -o /dev/null -w '%{http_code}\n'
+# 200</code></pre></div>
+    <p>Клиентский ping без интерфейса (если собран локально):</p>
+    <div class="code-wrap"><pre><code>atp ping --server status.example.com:443 --pubkey &lt;PUB&gt; --carrier tls --sni status.example.com --count 5
+atp ping --server status.example.com:443 --pubkey &lt;PUB&gt; --carrier media --count 5</code></pre></div>
+
+    <h2 id="ops">7. Обновление и логи</h2>
+    <p>Чтобы обновить сервер до свежей версии, просто <b>запустите ту же команду установки ещё раз</b> — идентичность и сертификат сохранятся, а бинарник и systemd-юниты обновятся:</p>
+    <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash</code></pre></div>
+    <p>Логи служб:</p>
+    <div class="code-wrap"><pre><code>journalctl -u atp-tls -u atp-media -u atp-nat -f</code></pre></div>
+    <div class="note red"><b>Никогда не запускайте боевые atp-tls/atp-media с <code>--verbose</code>.</b> На 1 vCPU per-packet логи (<code>SendIp</code>/<code>l3 rx</code>) в journald под нагрузкой вызывают фризы на несколько секунд. <code>--verbose</code> — только коротко для отладки.</div>
+    <p>Сертификат Let's Encrypt продлевается автоматически (<code>certbot.timer</code>); deploy-hook перезапустит <code>atp-tls</code>. Проверить таймер:</p>
+    <div class="code-wrap"><pre><code>systemctl list-timers | grep certbot</code></pre></div>
+    <p>Где что лежит:</p>
+    <table>
+      <tbody>
+        <tr><td><code>/etc/allotrope/key.txt</code></td><td>seed + pubkey сервера (chmod 600, <b>никому не показывать seed</b>)</td></tr>
+        <tr><td><code>/etc/allotrope/seed.env</code></td><td>seed для systemd-служб</td></tr>
+        <tr><td><code>/etc/allotrope/subscription.txt</code></td><td>ключ подписки <code>ATP1-…</code> для клиентов</td></tr>
+        <tr><td><code>/etc/letsencrypt/live/&lt;домен&gt;/</code></td><td>сертификат Let's Encrypt</td></tr>
+        <tr><td><code>/etc/systemd/system/atp-*.service</code></td><td>службы exit-узла</td></tr>
+        <tr><td><code>/usr/local/bin/atp</code></td><td>бинарник протокола</td></tr>
+        <tr><td><code>/usr/local/sbin/atp-nat.sh</code></td><td>NAT/forwarding (запускается <code>atp-nat.service</code>)</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="security">8. Безопасность</h2>
+    <ul>
+      <li><b>Смените root-пароль</b> после первой настройки или, лучше, добавьте SSH-ключ и отключите вход по паролю (<code>PasswordAuthentication no</code> в <code>/etc/ssh/sshd_config</code>).</li>
+      <li><code>/etc/allotrope/key.txt</code> и <code>seed.env</code> — это приватный ключ сервера. Если сервер скомпрометирован, пересоздайте идентичность (удалите <code>key.txt</code> и перезапустите установщик) и заново раздайте ключ подписки.</li>
+      <li>Не публикуйте seed и не пересылайте его клиентам — клиентам нужен только ключ <code>ATP1-…</code>.</li>
+      <li>Держите систему обновлённой: <code>apt update &amp;&amp; apt upgrade</code>.</li>
+    </ul>
+
+    <p style="margin-top:34px"><a class="btn btn-primary" href="clients.html">Дальше: настроить клиентов →</a> <a class="btn btn-ghost" href="troubleshooting.html">Если что-то не работает</a></p>
+  </article>
+</div>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Установка</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>

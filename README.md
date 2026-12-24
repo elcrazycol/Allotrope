@@ -12,6 +12,27 @@
 
 Ассеты лежат в [`assets/logo/`](assets/logo/): исходник `allotrope-logo.png` (прозрачный фон), `allotrope-logo.svg`, экспорты 16–1024 px и `allotrope-app-icon-1024.png`. Из них собраны иконка/меню-бар macOS (`clients/macos/Resources/`) и адаптивные + legacy иконки Android (`clients/android/app/src/main/res/mipmap-*`).
 
+## Установка сервера одной командой
+
+Готовый установщик для чистого KVM VPS (Debian 12/13, Ubuntu 22.04/24.04). Сам ставит пакеты, бинарник (или собирает из исходников), Let's Encrypt, NAT и systemd, затем печатает ключ подписки `ATP1-…`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash
+```
+
+Пошаговая инструкция с картинками: **[Wiki — установка сервера](https://elcrazycol.github.io/Allotrope/server.html)** · [Клиенты](https://elcrazycol.github.io/Allotrope/clients.html) · [Помощь](https://elcrazycol.github.io/Allotrope/troubleshooting.html)
+
+Без интерактива:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash -s -- \
+  --domain status.example.com --email you@example.com --name "My server" --yes
+# только Media (UDP/443), без домена и certbot:
+curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash -s -- --no-tls --name "My server" --yes
+```
+
+Исходник установщика: [`scripts/install.sh`](scripts/install.sh). Скрипт идемпотентен: повторный запуск обновляет бинарник/юниты, сохраняя seed и сертификат.
+
 ## Идея
 
 Одно зашифрованное ядро туннеля и сменные **носители** с легитимными «легендами»: TLS 1.3 + WebSocket/HTTPS с decoy-сайтом (M2), WebRTC-звонок (DTLS-SRTP поверх UDP) для игр и голоса (M3), HTTP/3 (QUIC), CDN-фронт и аварийный низкоскоростной канал (позже).

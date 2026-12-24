@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Allotrope — личный VPN-сервер за одну команду</title>
+<meta name="description" content="Allotrope (ATP/1) — открытый self-hosted туннель для жёстких блокировок: установка сервера одной командой, клиенты для Android и macOS, TLS/WS + DTLS-SRTP.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Установка сервера</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <div class="eyebrow">open source · self-hosted · ATP/1</div>
+        <h1>Личный VPN-сервер<br><span class="grad">за одну команду</span></h1>
+        <p class="lead">Allotrope — устойчивый к DPI туннель для жёстких блокировок. Один VPS, один ключ подписки, ноль ручной настройки: TLS/WS под видом обычного HTTPS и DTLS-SRTP под видом WebRTC-медиа.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="server.html">Установить сервер →</a>
+          <a class="btn btn-ghost" href="clients.html">Клиенты Android / macOS</a>
+          <a class="btn btn-ghost" href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Скачать ↗</a>
+        </div>
+        <p style="color:var(--muted);font-size:13px;margin-top:18px">Debian 12/13 · Ubuntu 22.04/24.04 · KVM · 1 vCPU / 1 ГБ RAM · домен желателен (TLS), без домена — Media-only</p>
+      </div>
+      <div class="hero-art">
+        <img src="img/terminal-install.svg" alt="Пример установки Allotrope одной командой">
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <h2>Почему это работает</h2>
+      <p class="sub">Никаких самописных «выглядит как случайные байты» протоколов: на проводе — легитимные транспортные профили, а внутри — собственное шифрование с постквантовым обменом ключей.</p>
+      <div class="cards">
+        <div class="card"><div class="ico">🔒</div><h3>TLS 1.3 + WebSocket</h3><p>TCP/443 неотличим от обычного HTTPS: валидный Let's Encrypt сертификат и decoy-сайт «Kestrel Metrics» для активных зондов.</p></div>
+        <div class="card green"><div class="ico">🎙️</div><h3>DTLS-SRTP media</h3><p>UDP/443 как WebRTC-голос: DTLS 1.2, SRTP_AEAD_AES_128_GCM, RTP-заголовки, STUN-ответы и шейпинг медиа-пакетов.</p></div>
+        <div class="card"><div class="ico">⚡</div><h3>Быстрый и живучий</h3><p>FEC 4+1 для L3, 0-RTT resume сессий, автоматическое переподключение при обрыве, keepalive для NAT, живой ping по нажатию.</p></div>
+        <div class="card green"><div class="ico">📱</div><h3>Клиенты как часы</h3><p>Минималистичные Android (VpnService + виджет 1×1) и macOS (menu bar) клиенты. Один ключ <code>ATP1-…</code> — и всё работает.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <h2>Как это устроено</h2>
+      <p class="sub">Один VPS = вход и выход. Клиент шифрует трафик в ATP-конверт и отправляет по выбранному носителю; сервер расшифровывает, выходит в интернет через NAT и возвращает ответы обратно в тот же туннель.</p>
+      <div class="arch"><img src="img/architecture.svg" alt="Схема Allotrope: клиент, VPS, интернет"></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <h2>Клиенты</h2>
+      <p class="sub">Тёмный минималистичный интерфейс, переключение одним касанием, пинг только по нажатию и виджет на домашний экран.</p>
+      <div class="shot-grid">
+        <div class="shot"><img src="img/phone-connected.png" alt="Android клиент: подключено"><div class="cap">Android: подключено, пинг по нажатию</div></div>
+        <div class="shot"><img src="img/mac-popover.png" alt="macOS клиент: menu bar поповер"><div class="cap">macOS: только иконка в строке меню</div></div>
+        <div class="shot"><img src="img/widget-on.png" alt="Android виджет 1×1"><div class="cap">Android-виджет 1×1: серый выкл → цветной вкл</div></div>
+      </div>
+      <p style="margin-top:22px"><a class="btn btn-ghost" href="clients.html">Подробнее о клиентах →</a></p>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <h2>Установка за 3 шага</h2>
+      <p class="sub">Вся серверная часть ставится одной командой на чистый Debian/Ubuntu VPS. Скрипт сам поставит пакеты, скачает бинарник (или соберёт из исходников), выпустит сертификат, настроит NAT/systemd и напечатает ключ подписки.</p>
+      <div class="steps">
+        <div class="step">
+          <h3>Арендуйте KVM VPS и направьте домен на его IP</h3>
+          <p>Минимум: 1 vCPU, 1 ГБ RAM, Debian 12/13 или Ubuntu 22.04/24.04. Откройте входящие <b>TCP 443</b>, <b>UDP 443</b> и <b>TCP 80</b> (для Let's Encrypt). A-запись домена должна указывать на IP сервера.</p>
+        </div>
+        <div class="step">
+          <h3>Выполните одну команду под root</h3>
+          <div class="code-wrap"><pre><code>curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/install.sh | sudo bash</code></pre></div>
+          <p>Скрипт спросит домен, email и название сервера. Без домена можно поставить только Media-режим: добавьте флаг <code>--no-tls</code>.</p>
+        </div>
+        <div class="step">
+          <h3>Вставьте ключ подписки в клиент</h3>
+          <p>В конце установки появится ключ <code>ATP1-…</code> (он же лежит в <code>/etc/allotrope/subscription.txt</code>). Вставьте его в Android-приложение или macOS-клиент и нажмите переключатель.</p>
+        </div>
+      </div>
+      <p><a class="btn btn-primary" href="server.html">Полная пошаговая инструкция →</a></p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Установка</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>
