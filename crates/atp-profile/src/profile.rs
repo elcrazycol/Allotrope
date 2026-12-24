@@ -5,19 +5,53 @@
 //! tunnel addresses. Version 1 single-server keys are still accepted and are
 //! transparently converted into a one-server subscription.
 //!
-//! Version 2 payload (base64url JSON after `ATP1-`):
-//! `{ "v": 2, "name": "My subscription", "servers": [ { "name": "...", ... } ] }`
+//! Version 3 payload (base64url JSON after `ATP1-`):
+//! `{ "v": 3, "name": "My subscription", "servers": [ { "name": "...", ... } ] }`
+//! Version 3 adds optional per-server `auth` metadata (per-user token,
+//! user/device/key ids, quota and expiry hints) for future multi-user panels.
+//! Keys v1/v2 are accepted and transparently upgraded to v3 in memory.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-use crate::client::CarrierArgs;
+/// Carrier selection shared by client subcommands.
+#[derive(clap::Args, Debug, Clone)]
+pub struct CarrierArgs {
+    /// Carrier: `udp` (M1 plain UDP PoC, not stealthy), `tls`
+    /// (TLS 1.3 + WebSocket with a decoy website) or `media`
+    /// (DTLS 1.2 + SRTP over UDP, WebRTC-style media transport).
+    #[arg(long, default_value = "udp")]
+    pub carrier: String,
+    /// TLS SNI / certificate name (default: hostname from --server).
+    #[arg(long)]
+    pub sni: Option<String>,
+    /// Extra CA certificate (PEM) to trust for the TLS carrier.
+    #[arg(long)]
+    pub tls_ca: Option<PathBuf>,
+    /// WebSocket path used by the tunnel (must match the server's --ws-path).
+    #[arg(long, default_value = "/api/events")]
+    pub ws_path: String,
+    /// Media-carrier shaping profile: `plain`, `voice` or `video`.
+    #[arg(long, default_value = "plain")]
+    pub media_profile: String,
+}
+
+impl CarrierArgs {
+    pub fn is_tls(&self) -> bool {
+        self.carrier.eq_ignore_ascii_case("tls")
+    }
+
+    pub fn is_media(&self) -> bool {
+        self.carrier.eq_ignore_ascii_case("media")
+    }
+}
 
 pub const KEY_PREFIX: &str = "ATP1-";
-pub const PROFILE_VERSION: u8 = 2;
+pub const PROFILE_VERSION: u8 = 3;
 /// Hard cap to keep keys small and UIs sane.
 pub const MAX_SERVERS: usize = 64;
 const DEFAULT_NETMASK: &str = "255.255.255.0";
@@ -70,6 +104,55 @@ pub struct MediaProfile {
     pub peer: String,
 }
 
+/// Optional per-key authentication / quota metadata (profile v3).
+/// This is a forward-compatible carrier for future multi-user panels; the
+/// current server ignores it until the AUTH handshake is enabled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthProfile {
+    /// Secret user/key token sent to the server during AUTH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Human-readable user identifier/name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Stable per-device identifier (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// Panel-side key identifier for revoke/audit (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Informational traffic quota in bytes (enforcement happens server-side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    /// Informational expiry Unix timestamp in seconds (enforced server-side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl AuthProfile {
+    pub fn normalize(mut self) -> Self {
+        fn clean(value: Option<String>) -> Option<String> {
+            value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        }
+        self.token = clean(self.token);
+        self.user = clean(self.user);
+        self.device_id = clean(self.device_id);
+        self.key_id = clean(self.key_id);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.token.is_none()
+            && self.user.is_none()
+            && self.device_id.is_none()
+            && self.key_id.is_none()
+            && self.quota_bytes.is_none()
+            && self.expires_at.is_none()
+    }
+}
+
 /// One server inside a subscription.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerProfile {
@@ -90,6 +173,9 @@ pub struct ServerProfile {
     pub mtu: u16,
     #[serde(default = "default_fec")]
     pub fec: String,
+    /// Optional per-user auth/quota metadata (v3; ignored by older servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
 }
 
 /// Subscription: a display name plus an ordered list of servers.
@@ -165,6 +251,7 @@ impl ServerProfile {
             netmask: default_netmask(),
             mtu: default_mtu(),
             fec: default_fec(),
+            auth: None,
         }
     }
 
@@ -198,6 +285,20 @@ impl ServerProfile {
         if self.carrier.trim().is_empty() {
             self.carrier = default_carrier();
         }
+        self.auth = self
+            .auth
+            .take()
+            .map(AuthProfile::normalize)
+            .filter(|a| !a.is_empty());
+        self
+    }
+
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth.as_ref().and_then(|a| a.token.as_deref())
+    }
+
+    pub fn with_auth(mut self, auth: AuthProfile) -> Self {
+        self.auth = Some(auth.normalize()).filter(|a| !a.is_empty());
         self
     }
 
@@ -297,6 +398,13 @@ impl ServerProfile {
         if carrier == "tls" && self.tls.sni.trim().is_empty() {
             bail!("profile TLS SNI is empty");
         }
+        if let Some(auth) = &self.auth {
+            if let Some(token) = &auth.token {
+                if token.chars().any(char::is_whitespace) {
+                    bail!("profile auth token must not contain whitespace");
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -323,9 +431,8 @@ impl Profile {
             server.name = candidate;
             out.push(server);
         }
-        if self.v == 0 {
-            self.v = PROFILE_VERSION;
-        }
+        // Upgrade v1/v2 keys to the current on-wire version in memory.
+        self.v = PROFILE_VERSION;
         self.servers = out;
         self
     }
@@ -346,13 +453,26 @@ impl Profile {
             bail!("nothing to merge: no subscription keys");
         }
         let mut servers: Vec<ServerProfile> = Vec::new();
-        let mut seen: HashSet<(String, u16, String)> = HashSet::new();
+        let mut seen: HashSet<(String, u16, String, String)> = HashSet::new();
         for profile in profiles {
             for server in profile.servers {
+                let auth_key = server
+                    .auth
+                    .as_ref()
+                    .map(|a| {
+                        format!(
+                            "{}:{}:{}",
+                            a.token.as_deref().unwrap_or(""),
+                            a.key_id.as_deref().unwrap_or(""),
+                            a.device_id.as_deref().unwrap_or("")
+                        )
+                    })
+                    .unwrap_or_default();
                 let key = (
                     server.host.trim().to_ascii_lowercase(),
                     server.port,
                     server.pubkey.trim().to_ascii_lowercase(),
+                    auth_key,
                 );
                 if seen.insert(key) {
                     servers.push(server);
@@ -427,6 +547,11 @@ impl Profile {
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).context("invalid subscription key: bad payload")?;
 
+        if let Some(v) = value.get("v").and_then(serde_json::Value::as_u64) {
+            if v > PROFILE_VERSION as u64 {
+                bail!("unsupported profile version {v}");
+            }
+        }
         let profile = if value.get("servers").is_some() {
             let profile: Profile =
                 serde_json::from_value(value).context("invalid subscription key: bad payload")?;
@@ -454,6 +579,7 @@ impl Profile {
                 netmask: legacy.netmask,
                 mtu: legacy.mtu,
                 fec: legacy.fec,
+                auth: None,
             }
             .normalize();
             Profile {
@@ -506,7 +632,7 @@ mod tests {
         let key = p.encode().unwrap();
         assert!(key.starts_with(KEY_PREFIX));
         let decoded = Profile::decode(&format!("  \n{key}\n")).unwrap();
-        assert_eq!(decoded.v, 2);
+        assert_eq!(decoded.v, PROFILE_VERSION);
         assert_eq!(decoded.servers.len(), 1);
         let srv = decoded.first_server().unwrap();
         assert_eq!(srv.host, "status.example.test");
@@ -569,7 +695,7 @@ mod tests {
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&old).unwrap())
         );
         let p = Profile::decode(&key).unwrap();
-        assert_eq!(p.v, 2);
+        assert_eq!(p.v, PROFILE_VERSION);
         assert_eq!(p.servers.len(), 1);
         assert_eq!(p.servers[0].name, "Old server");
         assert_eq!(p.servers[0].host, "old.example.test");
@@ -625,5 +751,94 @@ mod tests {
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&raw).unwrap())
         );
         assert!(Profile::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn v2_key_upgrades_to_v3_and_v3_auth_roundtrips() {
+        let old = serde_json::json!({
+            "v": 2,
+            "name": "Legacy v2",
+            "servers": [{
+                "name": "Server",
+                "host": "srv.example.test",
+                "port": 443,
+                "pubkey": "66".repeat(32),
+                "carrier": "tls",
+                "tls": {"sni": "srv.example.test", "path": "/api/events", "address": "10.7.0.2", "peer": "10.7.0.1"},
+                "media": {"media_profile": "voice", "address": "10.8.0.2", "peer": "10.8.0.1"},
+                "netmask": "255.255.255.0",
+                "mtu": 1280,
+                "fec": "4+1"
+            }]
+        });
+        let key = format!(
+            "{KEY_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&old).unwrap())
+        );
+        let p = Profile::decode(&key).unwrap();
+        assert_eq!(p.v, PROFILE_VERSION);
+        assert!(p.servers[0].auth.is_none());
+
+        let mut server = sample_server("srv.example.test", &"77".repeat(32), "User server");
+        server = server.with_auth(AuthProfile {
+            token: Some("secret-token-123".into()),
+            user: Some("alice".into()),
+            device_id: Some("phone-1".into()),
+            key_id: Some("key-42".into()),
+            quota_bytes: Some(50 * 1024 * 1024 * 1024),
+            expires_at: Some(1_900_000_000),
+        });
+        // Per-user tunnel IPs live in the existing tls/media address fields.
+        server.tls.address = "10.7.0.42".into();
+        server.media.address = "10.8.0.42".into();
+        let profile = Profile {
+            v: PROFILE_VERSION,
+            name: "Alice".into(),
+            servers: vec![server],
+        }
+        .normalize();
+        let decoded = Profile::decode(&profile.encode().unwrap()).unwrap();
+        let srv = decoded.first_server().unwrap();
+        let auth = srv.auth.as_ref().unwrap();
+        assert_eq!(auth.token.as_deref(), Some("secret-token-123"));
+        assert_eq!(auth.user.as_deref(), Some("alice"));
+        assert_eq!(auth.device_id.as_deref(), Some("phone-1"));
+        assert_eq!(auth.key_id.as_deref(), Some("key-42"));
+        assert_eq!(auth.quota_bytes, Some(50 * 1024 * 1024 * 1024));
+        assert_eq!(srv.tls.address, "10.7.0.42");
+        assert_eq!(srv.media.address, "10.8.0.42");
+    }
+
+    #[test]
+    fn merge_keeps_same_server_with_different_user_tokens() {
+        let pk = "88".repeat(32);
+        let mut s1 = sample_server("srv.example.test", &pk, "Allotrope");
+        s1 = s1.with_auth(AuthProfile {
+            token: Some("token-a".into()),
+            user: Some("alice".into()),
+            ..Default::default()
+        });
+        let mut s2 = sample_server("srv.example.test", &pk, "Allotrope");
+        s2 = s2.with_auth(AuthProfile {
+            token: Some("token-b".into()),
+            user: Some("bob".into()),
+            ..Default::default()
+        });
+        let a = Profile {
+            v: PROFILE_VERSION,
+            name: "A".into(),
+            servers: vec![s1],
+        }
+        .normalize();
+        let b = Profile {
+            v: PROFILE_VERSION,
+            name: "B".into(),
+            servers: vec![s2],
+        }
+        .normalize();
+        let merged = Profile::merge(vec![a, b], Some("Users")).unwrap();
+        assert_eq!(merged.servers.len(), 2);
+        assert_eq!(merged.servers[0].name, "Allotrope");
+        assert_eq!(merged.servers[1].name, "Allotrope 2");
     }
 }

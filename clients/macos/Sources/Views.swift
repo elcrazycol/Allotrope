@@ -207,7 +207,7 @@ struct SettingsView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Picker("Протокол", selection: $carrierDraft) {
-                    Text("Как в ключе").tag("")
+                    Text("Авто").tag("")
                     Text("TLS / WebSocket").tag("tls")
                     Text("Media (UDP)").tag("media")
                 }

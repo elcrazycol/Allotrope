@@ -2,7 +2,6 @@
 //! handshake, ping/echo/bench and the SOCKS5 proxy listener.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,45 +19,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::node::{
+use atp_node::node::{
     bridge_tcp_stream, L3FecConfig, Node, NodeConfig, NodeEvent, NodeHandle, NodeRole,
 };
-use crate::profile::{Profile, ServerProfile};
-use crate::proxy_proto;
+use atp_node::proxy_proto;
+use atp_node::tun::TunDevice;
+pub use atp_profile::CarrierArgs;
+use atp_profile::{Profile, ServerProfile};
+
 use crate::status::ClientStatus;
-use crate::tun::TunDevice;
-
-/// Carrier selection shared by client subcommands.
-#[derive(clap::Args, Debug, Clone)]
-pub struct CarrierArgs {
-    /// Carrier: `udp` (M1 plain UDP PoC, not stealthy), `tls`
-    /// (TLS 1.3 + WebSocket with a decoy website) or `media`
-    /// (DTLS 1.2 + SRTP over UDP, WebRTC-style media transport).
-    #[arg(long, default_value = "udp")]
-    pub carrier: String,
-    /// TLS SNI / certificate name (default: hostname from --server).
-    #[arg(long)]
-    pub sni: Option<String>,
-    /// Extra CA certificate (PEM) to trust for the TLS carrier.
-    #[arg(long)]
-    pub tls_ca: Option<PathBuf>,
-    /// WebSocket path used by the tunnel (must match the server's --ws-path).
-    #[arg(long, default_value = "/api/events")]
-    pub ws_path: String,
-    /// Media-carrier shaping profile: `plain`, `voice` or `video`.
-    #[arg(long, default_value = "plain")]
-    pub media_profile: String,
-}
-
-impl CarrierArgs {
-    pub fn is_tls(&self) -> bool {
-        self.carrier.eq_ignore_ascii_case("tls")
-    }
-
-    pub fn is_media(&self) -> bool {
-        self.carrier.eq_ignore_ascii_case("media")
-    }
-}
 
 fn host_from_server(input: &str) -> String {
     if let Some(rest) = input.strip_prefix('[') {
@@ -344,9 +313,45 @@ async fn reconnect_once(
     ))
 }
 
+async fn alternate_reachable(targets: &[ReconnectTarget]) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let mut set: JoinSet<bool> = JoinSet::new();
+    for target in targets.iter().cloned() {
+        set.spawn(async move {
+            if target.configure_bypass {
+                if let SocketAddr::V4(v4) = target.server_addr {
+                    if atp_node::tun::ensure_server_bypass(*v4.ip()).is_err() {
+                        return false;
+                    }
+                }
+            }
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                probe_endpoint(
+                    &target.server_input,
+                    target.server_addr,
+                    &target.carrier_opts,
+                    target.server_pub,
+                ),
+            )
+            .await;
+            matches!(result, Ok(Ok(_)))
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok(true) = joined {
+            return true;
+        }
+    }
+    false
+}
+
 async fn reconnect_supervisor(
     target: ReconnectTarget,
     failovers: Vec<ReconnectTarget>,
+    protocol_alternates: Vec<ReconnectTarget>,
     node: NodeHandle,
     mut events: mpsc::UnboundedReceiver<NodeEvent>,
     mut creds: ResumeCreds,
@@ -365,6 +370,7 @@ async fn reconnect_supervisor(
         if let Some(status) = &status {
             status.set_reconnecting("reconnecting");
         }
+        let lost_at = Instant::now();
         let mut delay = Duration::from_millis(200);
         loop {
             let count = targets.len();
@@ -374,7 +380,7 @@ async fn reconnect_supervisor(
                 let candidate = targets[idx].clone();
                 if candidate.configure_bypass {
                     if let SocketAddr::V4(v4) = candidate.server_addr {
-                        if let Err(e) = crate::tun::ensure_server_bypass(*v4.ip()) {
+                        if let Err(e) = atp_node::tun::ensure_server_bypass(*v4.ip()) {
                             if verbose {
                                 eprintln!(
                                     "failover: cannot install bypass route for {} ({}): {e}",
@@ -460,6 +466,26 @@ async fn reconnect_supervisor(
             if connected {
                 break;
             }
+            // If both protocols are enabled (Auto) and the current carrier
+            // cannot reconnect anywhere for a few seconds, check whether the
+            // other carrier is actually reachable; if so, ask the front-end
+            // to restart the TUN session on it (different tunnel IP).
+            if !protocol_alternates.is_empty() && lost_at.elapsed() >= Duration::from_secs(5) {
+                let other_carrier = protocol_alternates[0].carrier_opts.carrier.clone();
+                if alternate_reachable(&protocol_alternates).await {
+                    if verbose {
+                        eprintln!(
+                            "failover: switching protocol {} -> {}",
+                            targets[0].carrier_opts.carrier, other_carrier
+                        );
+                    }
+                    if let Some(status) = &status {
+                        status.set_switch_carrier(&other_carrier);
+                    }
+                    let _ = node.shutdown().await;
+                    return;
+                }
+            }
             if verbose {
                 eprintln!(
                     "reconnect: all {} server(s) failed; retrying in {delay:?}",
@@ -475,18 +501,27 @@ async fn reconnect_supervisor(
 fn spawn_reconnect(
     target: ReconnectTarget,
     failovers: Vec<ReconnectTarget>,
+    protocol_alternates: Vec<ReconnectTarget>,
     node: NodeHandle,
     events: mpsc::UnboundedReceiver<NodeEvent>,
     creds: ResumeCreds,
 ) {
     if target.verbose {
         eprintln!(
-            "reconnect supervisor started (session {:08x}, {} failover server(s))",
+            "reconnect supervisor started (session {:08x}, {} failover server(s), {} protocol alternate(s))",
             creds.session_id,
-            failovers.len()
+            failovers.len(),
+            protocol_alternates.len()
         );
     }
-    tokio::spawn(reconnect_supervisor(target, failovers, node, events, creds));
+    tokio::spawn(reconnect_supervisor(
+        target,
+        failovers,
+        protocol_alternates,
+        node,
+        events,
+        creds,
+    ));
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -825,6 +860,7 @@ pub async fn run_socks(
                 configure_bypass: false,
             },
             Vec::new(),
+            Vec::new(),
             node.clone(),
             event_rx,
             ResumeCreds { session_id, ticket },
@@ -886,12 +922,17 @@ async fn handle_socks_connection(
 }
 
 /// Result of probing one server with an OSH handshake + encrypted ATP PING.
+type ProbeOutcome = Result<(f64, String), String>;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ServerPing {
     pub name: String,
     pub host: String,
     pub rtt_ms: Option<f64>,
     pub error: Option<String>,
+    /// Carrier chosen for the probe (with protocol Auto, the faster one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
 }
 
 /// One full OSH handshake + encrypted ATP PING/PONG against an endpoint.
@@ -960,6 +1001,203 @@ pub async fn probe_profile_server(
     probe_endpoint(&l3.server, addr, &args, pubkey).await
 }
 
+/// Normalize a UI carrier override. Empty/`auto`/`__auto__` means automatic
+/// selection between TLS and Media (returns `None`); explicit `tls`/`media`
+/// returns `Some(carrier)`.
+pub fn normalize_carrier_override(override_carrier: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = override_carrier.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lowered = raw.to_ascii_lowercase();
+    match lowered.as_str() {
+        "auto" | "__auto__" => Ok(None),
+        "tls" | "media" => Ok(Some(lowered)),
+        other => bail!("unsupported carrier {other:?}; expected `auto`, `tls` or `media`"),
+    }
+}
+
+/// Probe one server with a specific carrier, bounded by a 5s timeout.
+async fn probe_carrier(server: &ServerProfile, carrier: &str) -> Result<f64> {
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        probe_profile_server(server, Some(carrier)),
+    )
+    .await;
+    match result {
+        Ok(Ok(ms)) => Ok(ms),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(anyhow!("{carrier} ping timeout")),
+    }
+}
+
+/// Probe one server and pick the fastest working carrier.
+/// With an explicit `tls`/`media` override only that carrier is probed;
+/// with `None`/empty/`auto` both are probed concurrently and the lower RTT
+/// wins (tie -> TLS). Returns `(rtt_ms, carrier)`.
+pub async fn probe_server_best_carrier(
+    server: &ServerProfile,
+    carrier_override: Option<&str>,
+) -> Result<(f64, String)> {
+    match normalize_carrier_override(carrier_override)? {
+        Some(carrier) => {
+            let rtt = probe_carrier(server, &carrier).await?;
+            Ok((rtt, carrier))
+        }
+        None => {
+            let tls_fut = probe_carrier(server, "tls");
+            let media_fut = probe_carrier(server, "media");
+            tokio::pin!(tls_fut);
+            tokio::pin!(media_fut);
+            let mut tls: Option<Result<f64>> = None;
+            let mut media: Option<Result<f64>> = None;
+            tokio::select! {
+                r = &mut tls_fut => tls = Some(r),
+                r = &mut media_fut => media = Some(r),
+            }
+            let first_ok = tls.as_ref().is_some_and(|r| r.is_ok())
+                || media.as_ref().is_some_and(|r| r.is_ok());
+            if first_ok {
+                // Give the other protocol a short grace period so a slightly
+                // faster reachable protocol can still win, without waiting
+                // for a full timeout when the other one is blocked/dropped.
+                if tls.is_none() {
+                    tls = tokio::time::timeout(Duration::from_millis(350), &mut tls_fut)
+                        .await
+                        .ok();
+                } else if media.is_none() {
+                    media = tokio::time::timeout(Duration::from_millis(350), &mut media_fut)
+                        .await
+                        .ok();
+                }
+            } else if tls.is_none() {
+                tls = Some((&mut tls_fut).await);
+            } else if media.is_none() {
+                media = Some((&mut media_fut).await);
+            }
+            let tls = tls.unwrap_or_else(|| Err(anyhow!("TLS probe timed out")));
+            let media = media.unwrap_or_else(|| Err(anyhow!("Media probe timed out")));
+            match (tls, media) {
+                (Ok(t), Ok(m)) => {
+                    if t <= m {
+                        Ok((t, "tls".to_string()))
+                    } else {
+                        Ok((m, "media".to_string()))
+                    }
+                }
+                (Ok(t), Err(_)) => Ok((t, "tls".to_string())),
+                (Err(_), Ok(m)) => Ok((m, "media".to_string())),
+                (Err(t), Err(m)) => Err(anyhow!("TLS: {t:#}; Media: {m:#}")),
+            }
+        }
+    }
+}
+
+/// Result of picking the best server + carrier pair for a connection.
+#[derive(Clone, Debug)]
+pub struct SelectedEndpoint {
+    pub server: ServerProfile,
+    pub carrier: String,
+    pub rtt_ms: Option<f64>,
+    /// True when the user chose protocol Auto (mid-session switching allowed).
+    pub auto_carrier: bool,
+}
+
+/// Pick the endpoint to connect to.
+///
+/// * `carrier_override`: empty/`auto`/`None` = probe both TLS and Media and
+///   choose the fastest working one; `tls`/`media` = explicit choice.
+/// * `selection`: empty/`auto`/`__auto__` = probe every server and pick the
+///   lowest RTT (server + protocol pair in auto mode); otherwise exact server
+///   display name from the subscription.
+pub async fn select_endpoint_for_connect(
+    profile: &Profile,
+    carrier_override: Option<&str>,
+    selection: Option<&str>,
+) -> Result<SelectedEndpoint> {
+    if profile.servers.is_empty() {
+        bail!("subscription has no servers");
+    }
+    let explicit_carrier = normalize_carrier_override(carrier_override)?;
+    let auto_carrier = explicit_carrier.is_none();
+    let sel = selection.map(str::trim).unwrap_or("");
+    let is_auto_server = sel.is_empty() || sel.eq_ignore_ascii_case("auto") || sel == "__auto__";
+
+    if !is_auto_server {
+        let server = profile
+            .server(sel)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown server {sel:?} in subscription"))?;
+        if let Some(carrier) = explicit_carrier {
+            return Ok(SelectedEndpoint {
+                server,
+                carrier,
+                rtt_ms: None,
+                auto_carrier: false,
+            });
+        }
+        let (rtt, carrier) = probe_server_best_carrier(&server, None)
+            .await
+            .with_context(|| format!("no reachable carrier for {sel:?}"))?;
+        return Ok(SelectedEndpoint {
+            server,
+            carrier,
+            rtt_ms: Some(rtt),
+            auto_carrier,
+        });
+    }
+
+    let servers = profile.servers.clone();
+    let explicit_for_task = explicit_carrier.clone();
+    let mut set: JoinSet<(usize, Result<(f64, String)>)> = JoinSet::new();
+    for (idx, server) in servers.iter().cloned().enumerate() {
+        let carrier = explicit_for_task.clone();
+        set.spawn(async move {
+            let result = probe_server_best_carrier(&server, carrier.as_deref()).await;
+            (idx, result)
+        });
+    }
+    let mut best: Option<(usize, f64, String)> = None;
+    let mut errors = 0usize;
+    while let Some(joined) = set.join_next().await {
+        let Ok((idx, result)) = joined else {
+            errors += 1;
+            continue;
+        };
+        match result {
+            Ok((ms, carrier)) => {
+                if best.as_ref().is_none_or(|(_, best_ms, _)| ms < *best_ms) {
+                    best = Some((idx, ms, carrier));
+                }
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    if let Some((idx, ms, carrier)) = best {
+        return Ok(SelectedEndpoint {
+            server: servers[idx].clone(),
+            carrier,
+            rtt_ms: Some(ms),
+            auto_carrier,
+        });
+    }
+    let _ = errors;
+    // Nothing answered a probe: still try the first server with the key's
+    // default carrier (or the explicit override) so the caller can surface a
+    // concrete connection error.
+    let server = servers[0].clone();
+    let carrier = explicit_carrier.unwrap_or_else(|| {
+        server
+            .effective_carrier(None)
+            .unwrap_or_else(|_| "tls".into())
+    });
+    Ok(SelectedEndpoint {
+        server,
+        carrier,
+        rtt_ms: None,
+        auto_carrier,
+    })
+}
+
 /// Probe all servers of a subscription concurrently (order preserved).
 pub async fn ping_all_servers(
     profile: &Profile,
@@ -967,17 +1205,17 @@ pub async fn ping_all_servers(
 ) -> Vec<ServerPing> {
     let servers = profile.servers.clone();
     let carrier = carrier_override.map(|s| s.to_string());
-    let mut set: JoinSet<(usize, std::result::Result<f64, String>)> = JoinSet::new();
+    let mut set: JoinSet<(usize, ProbeOutcome)> = JoinSet::new();
     for (idx, server) in servers.iter().cloned().enumerate() {
         let carrier = carrier.clone();
         set.spawn(async move {
             let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                probe_profile_server(&server, carrier.as_deref()),
+                Duration::from_secs(7),
+                probe_server_best_carrier(&server, carrier.as_deref()),
             )
             .await;
             let mapped = match result {
-                Ok(Ok(ms)) => Ok(ms),
+                Ok(Ok((ms, chosen))) => Ok((ms, chosen)),
                 Ok(Err(e)) => Err(format!("{e:#}")),
                 Err(_) => Err("ping timeout".to_string()),
             };
@@ -991,17 +1229,19 @@ pub async fn ping_all_servers(
         };
         let server = &servers[idx];
         out[idx] = Some(match result {
-            Ok(ms) => ServerPing {
+            Ok((ms, carrier)) => ServerPing {
                 name: server.name.clone(),
                 host: server.host.clone(),
                 rtt_ms: Some(ms),
                 error: None,
+                carrier: Some(carrier),
             },
             Err(e) => ServerPing {
                 name: server.name.clone(),
                 host: server.host.clone(),
                 rtt_ms: None,
                 error: Some(e),
+                carrier: None,
             },
         });
     }
@@ -1013,6 +1253,7 @@ pub async fn ping_all_servers(
                 host: servers[i].host.clone(),
                 rtt_ms: None,
                 error: Some("probe cancelled".to_string()),
+                carrier: None,
             })
         })
         .collect()
@@ -1094,7 +1335,7 @@ pub async fn l3_options_for_server(
     let args = server.carrier_args(carrier_override)?;
     let l3 = server.l3_profile(carrier_override)?;
     let pubkey = server.pubkey_bytes()?;
-    let l3_fec = crate::node::parse_l3_fec(&l3.fec).map_err(|e| anyhow!("invalid FEC: {e}"))?;
+    let l3_fec = atp_node::node::parse_l3_fec(&l3.fec).map_err(|e| anyhow!("invalid FEC: {e}"))?;
     let local_ip: Ipv4Addr = l3
         .address
         .parse()
@@ -1205,6 +1446,71 @@ pub async fn l3_options_with_failover(
     Ok((primary, failovers))
 }
 
+/// Full L3 launch plan: primary endpoint, same-carrier server failovers and
+/// (in protocol Auto mode) alternate-carrier targets for protocol fallback.
+#[derive(Clone, Debug)]
+pub struct L3Plan {
+    pub primary: L3Options,
+    pub failovers: Vec<L3Options>,
+    pub protocol_alternates: Vec<L3Options>,
+}
+
+/// Build [`L3Plan`] for a chosen server/carrier. `carrier_override` should be
+/// an explicit carrier (`tls`/`media`); `auto_protocol` controls whether the
+/// other carrier is prepared for automatic TLS <-> Media switching.
+#[allow(clippy::too_many_arguments)]
+pub async fn l3_plan_with_failover(
+    profile: &Profile,
+    chosen: &ServerProfile,
+    carrier_override: Option<&str>,
+    auto_protocol: bool,
+    configure: bool,
+    routes: &str,
+    auto_ping: bool,
+    verbose: bool,
+) -> Result<L3Plan> {
+    let explicit = normalize_carrier_override(carrier_override)?.unwrap_or_else(|| {
+        chosen
+            .effective_carrier(None)
+            .unwrap_or_else(|_| "tls".into())
+    });
+    let (primary, failovers) = l3_options_with_failover(
+        profile,
+        chosen,
+        Some(&explicit),
+        configure,
+        routes,
+        auto_ping,
+        verbose,
+    )
+    .await?;
+    let mut protocol_alternates = Vec::new();
+    if auto_protocol {
+        let other = if explicit.eq_ignore_ascii_case("tls") {
+            "media"
+        } else {
+            "tls"
+        };
+        let (alt_primary, alt_failovers) = l3_options_with_failover(
+            profile,
+            chosen,
+            Some(other),
+            configure,
+            routes,
+            auto_ping,
+            verbose,
+        )
+        .await?;
+        protocol_alternates.push(alt_primary);
+        protocol_alternates.extend(alt_failovers);
+    }
+    Ok(L3Plan {
+        primary,
+        failovers,
+        protocol_alternates,
+    })
+}
+
 /// Run an L3 tunnel over an already-opened TUN device.
 ///
 /// Updates `status` (connecting → connected, live RTT, errors) and stops
@@ -1215,16 +1521,18 @@ pub async fn run_l3(
     cancel: Option<watch::Receiver<bool>>,
     status: Arc<ClientStatus>,
 ) -> Result<()> {
-    run_l3_with_failover(dev, opts, Vec::new(), cancel, status).await
+    run_l3_with_failover(dev, opts, Vec::new(), Vec::new(), cancel, status).await
 }
 
 /// Like [`run_l3`], but automatically fails over to the supplied fallback
 /// server options when the primary server cannot be reached either at startup
 /// or after a mid-session carrier loss.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_l3_with_failover(
     dev: TunDevice,
     opts: &L3Options,
     failovers: Vec<L3Options>,
+    protocol_alternates: Vec<L3Options>,
     cancel: Option<watch::Receiver<bool>>,
     status: Arc<ClientStatus>,
 ) -> Result<()> {
@@ -1292,7 +1600,7 @@ pub async fn run_l3_with_failover(
 
     let mut added_routes: Vec<String> = Vec::new();
     if active.configure {
-        if let Err(e) = crate::tun::configure_interface(
+        if let Err(e) = atp_node::tun::configure_interface(
             &ifname,
             active.local_ip,
             Some(active.peer_ip),
@@ -1305,7 +1613,7 @@ pub async fn run_l3_with_failover(
             return Err(e);
         }
         if let SocketAddr::V4(v4) = active.server_addr {
-            if let Err(e) = crate::tun::ensure_server_bypass(*v4.ip()) {
+            if let Err(e) = atp_node::tun::ensure_server_bypass(*v4.ip()) {
                 let e = anyhow::Error::from(e).context(
                     "cannot install a bypass route for the server; refusing to route the carrier into the tunnel",
                 );
@@ -1320,9 +1628,9 @@ pub async fn run_l3_with_failover(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Err(e) = crate::tun::add_route(&ifname, cidr) {
+                if let Err(e) = atp_node::tun::add_route(&ifname, cidr) {
                     for done in &added_routes {
-                        let _ = crate::tun::remove_route(&ifname, done);
+                        let _ = atp_node::tun::remove_route(&ifname, done);
                     }
                     let e = anyhow::Error::from(e)
                         .context(format!("failed to add route {cidr} via {ifname}"));
@@ -1350,8 +1658,9 @@ pub async fn run_l3_with_failover(
         .filter(|(idx, _)| *idx != chosen_index)
         .map(|(_, options)| reconnect_target_from_l3(options, Some(status.clone())))
         .collect();
-    let has_reconnect =
-        ticket.as_ref().is_some_and(|t| !t.is_empty()) || !failover_targets.is_empty();
+    let has_reconnect = ticket.as_ref().is_some_and(|t| !t.is_empty())
+        || !failover_targets.is_empty()
+        || !protocol_alternates.is_empty();
     let (tun_tx, tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     // With a reconnect supervisor, keep the session (streams/L3) alive
@@ -1366,10 +1675,15 @@ pub async fn run_l3_with_failover(
             .with_event_tx(event_tx)
             .with_carrier_lost_grace_secs(carrier_lost_grace),
     );
+    let protocol_alternates: Vec<ReconnectTarget> = protocol_alternates
+        .iter()
+        .map(|options| reconnect_target_from_l3(options, Some(status.clone())))
+        .collect();
     if has_reconnect {
         spawn_reconnect(
             reconnect_target_from_l3(&active, Some(status.clone())),
             failover_targets,
+            protocol_alternates,
             node.clone(),
             event_rx,
             ResumeCreds {
@@ -1544,12 +1858,16 @@ pub async fn run_l3_with_failover(
     reconnect_watch_task.abort();
     if active.configure {
         for cidr in &added_routes {
-            if let Err(e) = crate::tun::remove_route(&ifname, cidr) {
+            if let Err(e) = atp_node::tun::remove_route(&ifname, cidr) {
                 if active.verbose {
                     eprintln!("route cleanup {cidr} via {ifname}: {e}");
                 }
             }
         }
+    }
+    if let Some(next) = status.switch_carrier() {
+        println!("tun switching carrier to {next} ({reason})");
+        return Ok(());
     }
     println!("tun stopped ({reason})");
     match unexpected {
@@ -1593,7 +1911,7 @@ pub async fn run_tun(
 
     // Open the TUN device first (fail fast if not root), but do NOT configure
     // routes yet: carrier handshake must happen over the physical network.
-    let dev = crate::tun::open_tun()
+    let dev = atp_node::tun::open_tun()
         .context("failed to open TUN device (run as root / administrator)")?;
     let options = L3Options {
         server_name: server_input.to_string(),
@@ -1617,16 +1935,11 @@ pub async fn run_tun(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::Profile;
+    use atp_profile::Profile;
 
-    fn server(
-        profile: &Profile,
-        name: &str,
-        host: &str,
-        port: u16,
-    ) -> crate::profile::ServerProfile {
+    fn server(profile: &Profile, name: &str, host: &str, port: u16) -> atp_profile::ServerProfile {
         let template = profile.servers[0].clone();
-        let mut s = crate::profile::ServerProfile::default_for(host, &template.pubkey, name);
+        let mut s = atp_profile::ServerProfile::default_for(host, &template.pubkey, name);
         s.port = port;
         s.tls.sni = template.tls.sni.clone();
         s
@@ -1635,7 +1948,7 @@ mod tests {
     #[tokio::test]
     async fn l3_failover_plan_includes_compatible_servers_in_order() {
         let base =
-            crate::profile::ServerProfile::default_for("127.0.0.1", &"11".repeat(32), "Primary");
+            atp_profile::ServerProfile::default_for("127.0.0.1", &"11".repeat(32), "Primary");
         let profile = Profile {
             v: 2,
             name: "test".to_string(),
@@ -1682,15 +1995,12 @@ mod tests {
     #[tokio::test]
     async fn l3_failover_plan_skips_incompatible_tunnel_addresses() {
         let base =
-            crate::profile::ServerProfile::default_for("127.0.0.1", &"22".repeat(32), "Primary");
+            atp_profile::ServerProfile::default_for("127.0.0.1", &"22".repeat(32), "Primary");
         let mut media =
-            crate::profile::ServerProfile::default_for("127.0.0.2", &"22".repeat(32), "MediaOnly");
+            atp_profile::ServerProfile::default_for("127.0.0.2", &"22".repeat(32), "MediaOnly");
         media.carrier = "media".to_string();
-        let mut different = crate::profile::ServerProfile::default_for(
-            "127.0.0.3",
-            &"22".repeat(32),
-            "DifferentAddr",
-        );
+        let mut different =
+            atp_profile::ServerProfile::default_for("127.0.0.3", &"22".repeat(32), "DifferentAddr");
         different.tls.address = "10.99.0.2".to_string();
         let profile = Profile {
             v: 2,
@@ -1713,5 +2023,57 @@ mod tests {
         // compatible; DifferentAddr has a different tunnel IP and must be
         // skipped.
         assert_eq!(names, vec!["MediaOnly".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn l3_plan_in_auto_protocol_mode_prepares_alternate_carrier() {
+        let base =
+            atp_profile::ServerProfile::default_for("127.0.0.1", &"12".repeat(32), "Primary");
+        let profile = Profile {
+            v: 3,
+            name: "test".to_string(),
+            servers: vec![base],
+        };
+        let plan = l3_plan_with_failover(
+            &profile,
+            &profile.servers[0],
+            Some("tls"),
+            true,
+            false,
+            "none",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.primary.carrier.carrier, "tls");
+        assert_eq!(plan.primary.local_ip, Ipv4Addr::new(10, 7, 0, 2));
+        assert!(plan.failovers.is_empty());
+        assert_eq!(plan.protocol_alternates.len(), 1);
+        let alt = &plan.protocol_alternates[0];
+        assert_eq!(alt.carrier.carrier, "media");
+        assert_eq!(alt.local_ip, Ipv4Addr::new(10, 8, 0, 2));
+
+        // Explicit carrier mode must not prepare a protocol fallback.
+        let plan = l3_plan_with_failover(
+            &profile,
+            &profile.servers[0],
+            Some("media"),
+            false,
+            false,
+            "none",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.primary.carrier.carrier, "media");
+        assert!(plan.protocol_alternates.is_empty());
+
+        assert_eq!(normalize_carrier_override(Some("auto")).unwrap(), None);
+        assert_eq!(
+            normalize_carrier_override(Some("MEDIA")).unwrap(),
+            Some("media".to_string())
+        );
     }
 }

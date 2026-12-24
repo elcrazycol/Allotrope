@@ -175,7 +175,9 @@ dependencies = [
 name = "atp-android"
 version = "0.1.0"
 dependencies = [
- "atp-cli",
+ "atp-client",
+ "atp-node",
+ "atp-profile",
  "jni",
  "serde",
  "serde_json",
@@ -209,10 +211,30 @@ dependencies = [
  "anyhow",
  "async-trait",
  "atp-carriers",
+ "atp-client",
  "atp-core",
+ "atp-node",
+ "atp-profile",
+ "atp-server",
  "base64 0.22.1",
  "clap",
  "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "atp-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "atp-carriers",
+ "atp-core",
+ "atp-node",
+ "atp-profile",
  "libc",
  "serde",
  "serde_json",
@@ -231,6 +253,43 @@ dependencies = [
  "sha2",
  "thiserror 2.0.24",
  "x25519-dalek",
+]
+
+[[package]]
+name = "atp-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "atp-carriers",
+ "atp-core",
+ "libc",
+ "tokio",
+]
+
+[[package]]
+name = "atp-profile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "atp-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "atp-carriers",
+ "atp-core",
+ "atp-node",
+ "hex",
+ "tokio",
 ]
 
 [[package]]

@@ -40,6 +40,10 @@ pub struct StatusSnapshot {
     pub ping_pending: bool,
     pub uptime_secs: u64,
     pub message: String,
+    /// Set when the native client asks the front-end to restart the tunnel
+    /// with another carrier (TLS <-> Media). Absent in normal status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_to: Option<String>,
 }
 
 struct Inner {
@@ -51,6 +55,7 @@ struct Inner {
     ping_pending: bool,
     connected_at: Option<Instant>,
     message: String,
+    switch_to: Option<String>,
 }
 
 pub struct ClientStatus {
@@ -77,6 +82,7 @@ impl ClientStatus {
                 ping_pending: false,
                 connected_at: None,
                 message: String::new(),
+                switch_to: None,
             }),
             ping_notify: tokio::sync::Notify::new(),
             reconnect_notify: tokio::sync::Notify::new(),
@@ -103,6 +109,7 @@ impl ClientStatus {
             s.ping_pending = false;
             s.connected_at = None;
             s.message.clear();
+            s.switch_to = None;
         });
     }
 
@@ -124,6 +131,7 @@ impl ClientStatus {
             s.ping_pending = false;
             s.connected_at = Some(Instant::now());
             s.message.clear();
+            s.switch_to = None;
         });
     }
 
@@ -181,6 +189,7 @@ impl ClientStatus {
                 s.connected_at = Some(Instant::now());
             }
             s.message.clear();
+            s.switch_to = None;
         });
     }
 
@@ -190,7 +199,28 @@ impl ClientStatus {
             s.rtt_ms = None;
             s.ping_pending = false;
             s.message = message.to_string();
+            s.switch_to = None;
         });
+    }
+
+    /// Ask the front-end to restart the VPN session on another carrier
+    /// (e.g. TLS -> Media) after the current carrier became unusable.
+    pub fn set_switch_carrier(&self, carrier: &str) {
+        self.with(|s| {
+            s.state = State::Connecting;
+            s.rtt_ms = None;
+            s.ping_pending = false;
+            s.message = "reconnecting".to_string();
+            s.switch_to = Some(carrier.to_string());
+        });
+    }
+
+    pub fn switch_carrier(&self) -> Option<String> {
+        self.with(|s| s.switch_to.clone())
+    }
+
+    pub fn clear_switch_carrier(&self) {
+        self.with(|s| s.switch_to = None);
     }
 
     pub fn set_error(&self, message: impl Into<String>) {
@@ -201,6 +231,7 @@ impl ClientStatus {
             s.ping_pending = false;
             s.connected_at = None;
             s.message = message.into();
+            s.switch_to = None;
         });
     }
 
@@ -212,6 +243,7 @@ impl ClientStatus {
             s.ping_pending = false;
             s.connected_at = None;
             s.message.clear();
+            s.switch_to = None;
         });
     }
 
@@ -229,6 +261,7 @@ impl ClientStatus {
             ping_pending: s.ping_pending,
             uptime_secs: s.connected_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
             message: s.message.clone(),
+            switch_to: s.switch_to.clone(),
         })
     }
 }

@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
     private static final int COLOR_ROW_SELECTED = 0xFF1A2433;
     private static final int COLOR_PANEL = 0xFF111823;
 
-    private static final String[] PROTOCOL_LABELS = {"Как в ключе", "TLS", "Media"};
+    private static final String[] PROTOCOL_LABELS = {"Авто", "TLS", "Media"};
     private static final String[] PROTOCOL_VALUES = {"", "tls", "media"};
 
     private SharedPreferences prefs;

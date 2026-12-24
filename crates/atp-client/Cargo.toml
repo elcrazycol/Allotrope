@@ -1,0 +1,20 @@
+[package]
+name = "atp-client"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Allotrope client runtime: ping, SOCKS, L3 tunnel, helper daemon and status"
+
+[dependencies]
+anyhow.workspace = true
+atp-carriers.workspace = true
+atp-core.workspace = true
+atp-node.workspace = true
+atp-profile.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

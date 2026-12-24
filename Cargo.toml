@@ -3,6 +3,10 @@ resolver = "2"
 members = [
     "crates/atp-core",
     "crates/atp-carriers",
+    "crates/atp-profile",
+    "crates/atp-node",
+    "crates/atp-client",
+    "crates/atp-server",
     "crates/atp-cli",
     "crates/atp-android",
 ]
@@ -15,6 +19,10 @@ license = "Apache-2.0 OR MIT"
 [workspace.dependencies]
 atp-core = { path = "crates/atp-core" }
 atp-carriers = { path = "crates/atp-carriers" }
+atp-profile = { path = "crates/atp-profile" }
+atp-node = { path = "crates/atp-node" }
+atp-client = { path = "crates/atp-client" }
+atp-server = { path = "crates/atp-server" }
 
 socket2 = "0.5"
 async-trait = "0.1"

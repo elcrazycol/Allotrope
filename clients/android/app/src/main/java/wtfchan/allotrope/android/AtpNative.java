@@ -15,8 +15,19 @@ final class AtpNative {
      */
     static native String describe(String key, String carrier, String server);
 
-    /** Starts an L3 session on the VpnService tun fd. Returns JSON {ok} or {ok:false, error}. */
-    static native String startSession(int fd, String key, String carrier, String server);
+    /**
+     * Probes protocols/servers and returns the chosen endpoint JSON:
+     * {ok, name, servers, server, carrier, rtt_ms, auto_carrier, address, peer, mtu, fec, server_input}.
+     * Call from a background thread: may probe TLS and Media with timeouts.
+     */
+    static native String chooseCarrier(String key, String carrier, String server);
+
+    /**
+     * Starts an L3 session on the VpnService tun fd. `carrier` is the explicit
+     * carrier selected for the TUN address; `autoProtocol` remembers that the
+     * user chose protocol Auto (enables TLS <-> Media switching).
+     */
+    static native String startSession(int fd, String key, String carrier, String server, boolean autoProtocol);
 
     /** Returns JSON status: {state, carrier, server, handshake_ms, rtt_ms, ping_pending, uptime_secs, message}. */
     static native String statusJson();

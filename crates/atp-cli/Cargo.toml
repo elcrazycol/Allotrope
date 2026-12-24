@@ -16,7 +16,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 atp-carriers.workspace = true
+atp-client.workspace = true
 atp-core.workspace = true
+atp-node.workspace = true
+atp-profile.workspace = true
+atp-server.workspace = true
 clap.workspace = true
 hex.workspace = true
 libc.workspace = true

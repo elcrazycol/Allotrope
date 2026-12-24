@@ -72,7 +72,7 @@ sudo atp update
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
 | **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
 | **M4** Мульти-серверы, auto-select, миграция | 🟡 несколько серверов в одном ключе `ATP1-…`: выбор сервера и «Авто» по лучшему пингу в Android/macOS, пинг всех серверов, `atp profile-merge`, автоматический failover при недоступности активного сервера; пул серверов/карта сети — дальше |
-| **M5** TUN-клиенты Windows/macOS/Android | 🟡 macOS menu-bar клиент и Android VpnService-клиент готовы (`clients/macos`, `clients/android`), L3 data plane + FEC, `atp tun`; остался Windows Wintun |
+| **M5** TUN-клиенты Windows/macOS/Android | 🟡 macOS menu-bar клиент и Android VpnService-клиент готовы (`clients/macos`, `clients/android`), L3 data plane + FEC, `atp tun`, авто-выбор и переключение TLS ↔ Media; остался Windows Wintun |
 | **M6** QUIC/CDN/survival | ⏳ |
 
 ### M2: что именно сделано (и чего пока нет)
@@ -82,7 +82,7 @@ sudo atp update
 - **Decoy-сайт**: `GET /` отдаёт HTML-дашборд «Kestrel Metrics — Status», `/assets/app.css`, `/assets/app.js` (сам открывает WebSocket на тот же `/api/events`), `/healthz` → JSON 200, `/favicon.ico` → 204, остальное → 404. Обычный запрос на `/api/events` без Upgrade получает 404, а не 101. После 101 без валидного OSH соединение закрывается — туннель не раскрывается.
 - **`atp certgen`**: dev CA + сертификат сервера (PEM). Сервер также принимает любые PEM `--cert/--key`, включая полноценные ACME/Let's Encrypt-сертификаты; клиент без `--tls-ca` проверяет по системным/WebPKI-корням.
 - **SOCKS5-прокси** (`atp socks`): TCP CONNECT, no-auth, IPv4/IPv6/domain (домен резолвится на exit-узле), коды ошибок SOCKS5, один мультиплексированный ATP-сеанс на множество локальных TCP-соединений.
-- **Мультиплексированный node** (`crates/atp-cli/src/node.rs`): `OPEN_TCP` / `OPEN_OK` / `OPEN_ERR` / `CLOSE` control-кадры, потоки с независимыми `StreamSender`/`StreamReceiver`, отложенный `CLOSE` после `sender.is_drained()` (без обрезания ответов).
+- **Мультиплексированный node** (`crates/atp-node/src/node.rs`): `OPEN_TCP` / `OPEN_OK` / `OPEN_ERR` / `CLOSE` control-кадры, потоки с независимыми `StreamSender`/`StreamReceiver`, отложенный `CLOSE` после `sender.is_drained()` (без обрезания ответов).
 - Обратная совместимость: plain-UDP режим (`--carrier udp`) продолжает работать для `ping`/`echo`/`bench`.
 
 Пока нет (честные ограничения M2-PoC):
@@ -275,10 +275,11 @@ crates/
   atp-core/       # crypto, OSH, frame, replay, fec, session, stream, cc
   atp-carriers/   # Carrier trait; plain UDP; TLS 1.3 + WebSocket; DTLS-SRTP media;
                   #   decoy site; STUN decoy; certgen
-  atp-cli/        # бинарь `atp`: keygen, certgen, server, ping, echo, bench, socks, tun
-                  #   node.rs — мультиплексированный рантайм (proxy + L3)
-                  #   proxy_proto.rs — SOCKS5 и control-кодеки
-                  #   tun.rs — utun (macOS), /dev/net/tun (Linux), маршруты, ExitL3
+  atp-profile/    # ключи ATP1-… v3 (v1/v2 совместимость), профили, CarrierArgs
+  atp-node/       # мультиплексированный Node, proxy_proto, tun/ExitL3
+  atp-client/     # ping/socks/tun-клиент, reconnect/failover, helper, статус
+  atp-server/     # серверный рантайм UDP / TLS-WS / DTLS-SRTP
+  atp-cli/        # тонкий бинарь `atp`: keygen, certgen, server, ping, echo, bench, socks, tun, profile-key/merge, update, helper
 docs/
   DESIGN.md       # дизайн-док v0.8
 ```
@@ -286,5 +287,5 @@ docs/
 ## Дальше
 
 - **Полировка (следующее):** адаптивный FEC/dup по потерям, 20-мс каденция и комфорт-шум медиа-профиля, IPv6/dual-stack, авто-DNS, CLI-интеграция 0-RTT early data, персистентный anti-replay тикетов.
-- **M5b:** Windows Wintun + kill switch, автопереключение TLS ↔ Media по доступности/потерям, адаптивный FEC.
+- **M5b:** Windows Wintun + kill switch, адаптивный FEC.
 - **M4:** пул серверов, карта сети, dual-path/multi-carrier migration (автовыбор и failover уже работают).

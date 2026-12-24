@@ -36,7 +36,10 @@ public class AtpVpnService extends VpnService {
     private static final int NOTIF_ID = 1;
 
     private ParcelFileDescriptor tunFd;
-    private boolean running = false;
+    private volatile boolean running = false;
+    private volatile boolean starting = false;
+    private volatile int startGen = 0;
+    private volatile String forcedCarrier = null;
     private Handler handler;
     private String lastNotificationText = "";
     private String lastWidgetState = "";
@@ -171,7 +174,7 @@ public class AtpVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE.equals(action)) {
-            if (running || VpnState.isActive()) {
+            if (running || starting || VpnState.isActive()) {
                 stopVpnInternal(true);
             } else {
                 startVpn();
@@ -185,80 +188,169 @@ public class AtpVpnService extends VpnService {
     }
 
     private void startVpn() {
-        if (running) {
+        forcedCarrier = null;
+        startVpnInternal(false);
+    }
+
+    private void startVpnInternal(boolean restart) {
+        if (running || starting) {
             return;
         }
+        starting = true;
+        final int gen = ++startGen;
         networkArmedAt = SystemClock.elapsedRealtime() + 2500;
-        // Enter foreground immediately: the service may have been started via
-        // PendingIntent.getForegroundService() from the home-screen widget.
         ensureChannel();
-        showForeground("Подключение…");
+        if (restart) {
+            updateNotification("Подключение…");
+        } else {
+            // Enter foreground immediately: the service may have been started via
+            // PendingIntent.getForegroundService() from the home-screen widget.
+            showForeground("Подключение…");
+        }
         SharedPreferences prefs = getSharedPreferences("atp", MODE_PRIVATE);
-        String key = prefs.getString("key", "");
-        String carrier = prefs.getString("carrier", "");
-        String server = prefs.getString("server", "__auto__");
+        final String key = prefs.getString("key", "");
+        final String carrierPref = prefs.getString("carrier", "");
+        final String server = prefs.getString("server", "__auto__");
         if (key == null || key.trim().isEmpty()) {
+            starting = false;
             fail("Введите ключ подписки");
             return;
         }
-
-        ParcelFileDescriptor pendingFd = null;
-        try {
-            JSONObject desc = new JSONObject(AtpNative.describe(key, carrier, server));
-            if (!desc.optBoolean("ok", false)) {
-                fail(desc.optString("error", "Некорректный ключ подписки"));
-                return;
-            }
-            String address = desc.optString("address");
-            int mtu = desc.optInt("mtu", 1280);
-
-            Builder builder = new Builder();
-            builder.setSession("Allotrope");
-            builder.setMtu(mtu);
-            builder.addAddress(address, 24);
-            // Capture IPv6 too so it cannot leak around the IPv4 tunnel;
-            // the native side drops non-IPv4 packets and apps fall back to v4.
+        final String forced = forcedCarrier;
+        Thread worker = new Thread(() -> {
+            ParcelFileDescriptor pendingFd = null;
             try {
-                builder.addAddress("fd00:1::1", 64);
-                builder.addRoute("::", 0);
-            } catch (Exception ignored) {
-            }
-            builder.addRoute("0.0.0.0", 0);
-            builder.addDnsServer("1.1.1.1");
-            // Keep the carrier sockets (same app process) outside the VPN.
-            try {
-                builder.addDisallowedApplication(getPackageName());
-            } catch (Exception ignored) {
-            }
+                String effectiveCarrier;
+                JSONObject desc;
+                if (forced != null) {
+                    desc = new JSONObject(AtpNative.chooseCarrier(key, forced, server));
+                } else {
+                    desc = new JSONObject(AtpNative.chooseCarrier(key, carrierPref, server));
+                }
+                if (!desc.optBoolean("ok", false)) {
+                    failFromWorker(gen, desc.optString("error", "Некорректный ключ подписки"));
+                    return;
+                }
+                effectiveCarrier = desc.optString("carrier", carrierPref);
+                boolean autoProtocol = isAutoCarrier(carrierPref);
+                String address = desc.optString("address");
+                int mtu = desc.optInt("mtu", 1280);
+                if (gen != startGen) {
+                    return;
+                }
 
-            pendingFd = builder.establish();
-            if (pendingFd == null) {
-                fail("Система не разрешила VPN");
-                return;
-            }
-            JSONObject result = new JSONObject(AtpNative.startSession(pendingFd.getFd(), key, carrier, server));
-            if (!result.optBoolean("ok", false)) {
-                fail(result.optString("error", "Не удалось запустить туннель"));
-                return;
-            }
-            tunFd = pendingFd;
-            pendingFd = null;
-            running = true;
-            VpnState.set("connecting", -1, -1, "");
-            notifyWidgetState();
-            lastPollElapsed = SystemClock.elapsedRealtime();
-            handler.removeCallbacks(poller);
-            handler.postDelayed(poller, 250);
-        } catch (Exception e) {
-            Log.e(TAG, "startVpn failed", e);
-            fail("Ошибка запуска: " + e.getMessage());
-        } finally {
-            if (pendingFd != null) {
+                Builder builder = new Builder();
+                builder.setSession("Allotrope");
+                builder.setMtu(mtu);
+                builder.addAddress(address, 24);
+                // Capture IPv6 too so it cannot leak around the IPv4 tunnel;
+                // the native side drops non-IPv4 packets and apps fall back to v4.
                 try {
-                    pendingFd.close();
+                    builder.addAddress("fd00:1::1", 64);
+                    builder.addRoute("::", 0);
                 } catch (Exception ignored) {
                 }
+                builder.addRoute("0.0.0.0", 0);
+                builder.addDnsServer("1.1.1.1");
+                // Keep the carrier sockets (same app process) outside the VPN.
+                try {
+                    builder.addDisallowedApplication(getPackageName());
+                } catch (Exception ignored) {
+                }
+
+                pendingFd = builder.establish();
+                if (pendingFd == null) {
+                    failFromWorker(gen, "Система не разрешила VPN");
+                    return;
+                }
+                JSONObject result = new JSONObject(AtpNative.startSession(
+                        pendingFd.getFd(), key, effectiveCarrier, server, autoProtocol));
+                if (!result.optBoolean("ok", false)) {
+                    failFromWorker(gen, result.optString("error", "Не удалось запустить туннель"));
+                    return;
+                }
+                final ParcelFileDescriptor established = pendingFd;
+                pendingFd = null;
+                if (handler == null) {
+                    closeQuietly(established);
+                    return;
+                }
+                handler.post(() -> {
+                    if (gen != startGen) {
+                        AtpNative.stopSession();
+                        closeQuietly(established);
+                        return;
+                    }
+                    closeTun();
+                    tunFd = established;
+                    running = true;
+                    starting = false;
+                    VpnState.set("connecting", -1, -1, "");
+                    notifyWidgetState();
+                    lastPollElapsed = SystemClock.elapsedRealtime();
+                    handler.removeCallbacks(poller);
+                    handler.postDelayed(poller, 250);
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "startVpn failed", e);
+                failFromWorker(gen, "Ошибка запуска: " + e.getMessage());
+            } finally {
+                if (pendingFd != null) {
+                    closeQuietly(pendingFd);
+                }
             }
+        }, "atp-vpn-start");
+        worker.start();
+    }
+
+    private static boolean isAutoCarrier(String carrier) {
+        if (carrier == null) {
+            return true;
+        }
+        String c = carrier.trim();
+        return c.isEmpty() || c.equalsIgnoreCase("auto") || c.equals("__auto__");
+    }
+
+    private static void closeQuietly(ParcelFileDescriptor fd) {
+        if (fd != null) {
+            try {
+                fd.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void failFromWorker(int gen, String message) {
+        if (handler == null) {
+            return;
+        }
+        handler.post(() -> {
+            if (gen != startGen) {
+                return;
+            }
+            starting = false;
+            fail(message);
+        });
+    }
+
+    private void switchCarrier(String next) {
+        if (!running && !starting) {
+            return;
+        }
+        Log.i(TAG, "switching carrier to " + next);
+        running = false;
+        starting = false;
+        startGen++;
+        if (handler != null) {
+            handler.removeCallbacks(poller);
+        }
+        AtpNative.stopSession();
+        closeTun();
+        forcedCarrier = next;
+        VpnState.set("connecting", -1, -1, "reconnecting");
+        notifyWidgetState();
+        if (handler != null) {
+            handler.post(() -> startVpnInternal(true));
         }
     }
 
@@ -270,6 +362,11 @@ public class AtpVpnService extends VpnService {
             double rtt = o.isNull("rtt_ms") ? -1 : o.optDouble("rtt_ms", -1);
             double handshake = o.isNull("handshake_ms") ? -1 : o.optDouble("handshake_ms", -1);
             String message = o.optString("message", "");
+            String switchTo = o.optString("switch_to", "");
+            if (switchTo != null && !switchTo.isEmpty()) {
+                switchCarrier(switchTo);
+                return;
+            }
 
             if ("error".equals(state)) {
                 String error = message.isEmpty() ? "Ошибка подключения" : message;
@@ -308,6 +405,9 @@ public class AtpVpnService extends VpnService {
 
     private void fail(String message) {
         running = false;
+        starting = false;
+        startGen++;
+        forcedCarrier = null;
         if (handler != null) {
             handler.removeCallbacks(poller);
         }
@@ -321,6 +421,9 @@ public class AtpVpnService extends VpnService {
 
     private void stopVpnInternal(boolean markDisconnected) {
         running = false;
+        starting = false;
+        startGen++;
+        forcedCarrier = null;
         if (handler != null) {
             handler.removeCallbacks(poller);
         }
@@ -439,8 +542,11 @@ public class AtpVpnService extends VpnService {
             }
             wakeReceiverRegistered = false;
         }
-        if (running || tunFd != null) {
+        if (running || starting || tunFd != null) {
             running = false;
+            starting = false;
+            startGen++;
+            forcedCarrier = null;
             if (handler != null) {
                 handler.removeCallbacks(poller);
             }

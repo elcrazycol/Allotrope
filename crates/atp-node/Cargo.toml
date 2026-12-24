@@ -1,0 +1,18 @@
+[package]
+name = "atp-node"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Allotrope multiplexed ATP node, L3/TUN device helpers and exit router"
+
+[dependencies]
+anyhow.workspace = true
+atp-carriers.workspace = true
+atp-core.workspace = true
+libc.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+atp-carriers.workspace = true
+atp-core.workspace = true

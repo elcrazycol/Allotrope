@@ -81,7 +81,10 @@ final class AppModel: ObservableObject {
             }
             return "Подключено"
         case "connecting":
-            if let message = status.message, !message.isEmpty { return message }
+            if let message = status.message, !message.isEmpty {
+                if message == "reconnecting" { return "Переподключение…" }
+                return message
+            }
             return "Подключение…"
         case "error":
             return "Ошибка"

@@ -98,6 +98,24 @@ struct ProfileKeyArgs {
     mtu: u16,
     #[arg(long, default_value = "4+1")]
     fec: String,
+    /// Optional per-key auth token for future multi-user panels (key v3).
+    #[arg(long)]
+    auth_token: Option<String>,
+    /// Optional user display name/id stored in key v3 auth metadata.
+    #[arg(long)]
+    user: Option<String>,
+    /// Optional device identifier stored in key v3 auth metadata.
+    #[arg(long)]
+    device_id: Option<String>,
+    /// Optional panel key identifier stored in key v3 auth metadata.
+    #[arg(long)]
+    key_id: Option<String>,
+    /// Optional traffic quota hint in bytes (key v3 metadata).
+    #[arg(long)]
+    quota_bytes: Option<u64>,
+    /// Optional expiry hint as Unix timestamp seconds (key v3 metadata).
+    #[arg(long)]
+    expires_at: Option<u64>,
 }
 
 #[derive(Args, Debug)]
@@ -475,6 +493,22 @@ async fn main() -> Result<()> {
             srv.netmask = args.netmask;
             srv.mtu = args.mtu;
             srv.fec = args.fec;
+            if args.auth_token.is_some()
+                || args.user.is_some()
+                || args.device_id.is_some()
+                || args.key_id.is_some()
+                || args.quota_bytes.is_some()
+                || args.expires_at.is_some()
+            {
+                srv.auth = Some(profile::AuthProfile {
+                    token: args.auth_token,
+                    user: args.user,
+                    device_id: args.device_id,
+                    key_id: args.key_id,
+                    quota_bytes: args.quota_bytes,
+                    expires_at: args.expires_at,
+                });
+            }
             let key = p.encode()?;
             println!("{key}");
             Ok(())

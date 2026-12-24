@@ -16,11 +16,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex};
 
 use crate::client::{
-    l3_options_with_failover, ping_all_servers, run_l3_with_failover, select_server_for_connect,
-    ServerPing,
+    l3_plan_with_failover, normalize_carrier_override, ping_all_servers, run_l3_with_failover,
+    select_endpoint_for_connect, ServerPing,
 };
-use crate::profile::Profile;
 use crate::status::{ClientStatus, StatusSnapshot};
+use atp_profile::Profile;
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -226,6 +226,9 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
             return shared.response(false, Some(format!("unknown server {sel:?}")));
         }
     }
+    if let Err(e) = normalize_carrier_override(carrier_override.as_deref()) {
+        return shared.response(false, Some(format!("{e:#}")));
+    }
 
     let mut session = shared.session.lock().await;
     if let Some(existing) = session.as_ref() {
@@ -254,63 +257,86 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
     let status = shared.status.clone();
     let shared_weak = Arc::downgrade(shared);
     let gen = shared.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let user_auto_protocol = normalize_carrier_override(carrier_override.as_deref())
+        .ok()
+        .flatten()
+        .is_none();
     let join = tokio::spawn(async move {
-        let chosen = match select_server_for_connect(
-            &profile,
-            carrier_override.as_deref(),
-            selection.as_deref(),
-        )
-        .await
-        {
-            Ok(server) => server,
-            Err(e) => {
-                status.set_error(format!("{e:#}"));
-                eprintln!("helper: server selection failed: {e:#}");
-                if let Some(shared) = shared_weak.upgrade() {
-                    if shared.session_gen.load(Ordering::SeqCst) == gen {
-                        let mut guard = shared.session.lock().await;
-                        *guard = None;
-                    }
-                }
-                return;
-            }
-        };
-        let (options, failovers) = match l3_options_with_failover(
-            &profile,
-            &chosen,
-            carrier_override.as_deref(),
-            true,
-            "0.0.0.0/1,128.0.0.0/1",
-            true,
-            false,
-        )
-        .await
-        {
-            Ok(plan) => plan,
-            Err(e) => {
-                status.set_error(format!("{e:#}"));
-                eprintln!("helper: cannot prepare tunnel: {e:#}");
-                if let Some(shared) = shared_weak.upgrade() {
-                    if shared.session_gen.load(Ordering::SeqCst) == gen {
-                        let mut guard = shared.session.lock().await;
-                        *guard = None;
-                    }
-                }
-                return;
-            }
-        };
-
+        let mut forced_carrier: Option<String> = None;
         let backup = setup_network().await;
-        let result = match crate::tun::open_tun() {
-            Ok(dev) => {
-                run_l3_with_failover(dev, &options, failovers, Some(cancel_rx), status.clone())
+        let result: Result<()> = loop {
+            if *cancel_rx.borrow() {
+                status.set_disconnected();
+                break Ok(());
+            }
+            status.clear_switch_carrier();
+            let effective_override = forced_carrier.clone().or_else(|| carrier_override.clone());
+            let endpoint = match select_endpoint_for_connect(
+                &profile,
+                effective_override.as_deref(),
+                selection.as_deref(),
+            )
+            .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(e) => {
+                    status.set_error(format!("{e:#}"));
+                    eprintln!("helper: endpoint selection failed: {e:#}");
+                    break Err(e);
+                }
+            };
+            if *cancel_rx.borrow() {
+                status.set_disconnected();
+                break Ok(());
+            }
+            let plan = match l3_plan_with_failover(
+                &profile,
+                &endpoint.server,
+                Some(&endpoint.carrier),
+                user_auto_protocol,
+                true,
+                "0.0.0.0/1,128.0.0.0/1",
+                true,
+                false,
+            )
+            .await
+            {
+                Ok(plan) => plan,
+                Err(e) => {
+                    status.set_error(format!("{e:#}"));
+                    eprintln!("helper: cannot prepare tunnel: {e:#}");
+                    break Err(e);
+                }
+            };
+            if *cancel_rx.borrow() {
+                status.set_disconnected();
+                break Ok(());
+            }
+            let run = match atp_node::tun::open_tun() {
+                Ok(dev) => {
+                    run_l3_with_failover(
+                        dev,
+                        &plan.primary,
+                        plan.failovers,
+                        plan.protocol_alternates,
+                        Some(cancel_rx.clone()),
+                        status.clone(),
+                    )
                     .await
+                }
+                Err(e) => {
+                    let msg = format!("failed to open TUN device: {e}");
+                    status.set_error(msg.clone());
+                    Err(anyhow::anyhow!(msg))
+                }
+            };
+            if let Some(next) = status.switch_carrier() {
+                status.clear_switch_carrier();
+                eprintln!("helper: switching protocol to {next}");
+                forced_carrier = Some(next);
+                continue;
             }
-            Err(e) => {
-                let msg = format!("failed to open TUN device: {e}");
-                status.set_error(msg.clone());
-                Err(anyhow::anyhow!(msg))
-            }
+            break run;
         };
         if let Some(backup) = backup {
             restore_network(backup).await;

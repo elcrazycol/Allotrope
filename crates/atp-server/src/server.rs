@@ -24,8 +24,8 @@ use atp_core::stream::{decode_stream_payload, StreamReceiver};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 
-use crate::node::{Node, NodeConfig, NodeHandle, NodeRole};
-use crate::tun::ExitL3;
+use atp_node::node::{Node, NodeConfig, NodeHandle, NodeRole};
+use atp_node::tun::ExitL3;
 
 const RECV_BUF: usize = 65536;
 

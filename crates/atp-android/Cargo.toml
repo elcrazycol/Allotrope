@@ -9,7 +9,9 @@ description = "JNI bridge between the Android VpnService client and the ATP/1 co
 crate-type = ["cdylib"]
 
 [dependencies]
-atp-cli = { path = "../atp-cli" }
+atp-client = { workspace = true }
+atp-node = { workspace = true }
+atp-profile = { workspace = true }
 jni.workspace = true
 serde.workspace = true
 serde_json.workspace = true

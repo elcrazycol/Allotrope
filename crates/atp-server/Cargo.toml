@@ -1,0 +1,17 @@
+[package]
+name = "atp-server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Allotrope server runtime for UDP, TLS/WS and DTLS-SRTP carriers"
+
+[dependencies]
+anyhow.workspace = true
+atp-carriers.workspace = true
+atp-core.workspace = true
+atp-node.workspace = true
+hex.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

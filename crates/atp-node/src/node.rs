@@ -290,6 +290,8 @@ pub enum NodeCmd {
     },
     /// Drop the current carrier so the reconnect supervisor creates a new one.
     DropCarrier,
+    /// Stop the node task (used when switching to another carrier/protocol).
+    Shutdown,
     /// Swap the underlying carrier and install a resumed Session (same
     /// Session id, fresh keys) while keeping all streams/state alive.
     ReplaceTransport {
@@ -351,6 +353,11 @@ impl NodeHandle {
     /// Force a carrier reconnect (network handover / external signal).
     pub async fn drop_carrier(&self) -> std::result::Result<(), ()> {
         self.cmd_tx.send(NodeCmd::DropCarrier).await.map_err(|_| ())
+    }
+
+    /// Stop the node task cleanly (e.g. before restarting on another carrier).
+    pub async fn shutdown(&self) -> std::result::Result<(), ()> {
+        self.cmd_tx.send(NodeCmd::Shutdown).await.map_err(|_| ())
     }
 
     /// Measure encrypted tunnel RTT with an ATP PING/PONG exchange.
@@ -522,6 +529,7 @@ pub struct Node {
     keepalive_counter: u64,
     l3_offline_queue: Vec<Vec<u8>>,
     pending_pings: HashMap<u64, (Instant, oneshot::Sender<f64>)>,
+    shutdown: bool,
 }
 
 impl Node {
@@ -555,6 +563,7 @@ impl Node {
             keepalive_counter: 1,
             l3_offline_queue: Vec::new(),
             pending_pings: HashMap::new(),
+            shutdown: false,
         };
         let task = tokio::spawn(async move {
             let verbose = node.config.verbose;
@@ -600,7 +609,12 @@ impl Node {
                     }
                     self.on_carrier_lost();
                 }
-                Step::Cmd(Some(cmd)) => self.handle_cmd(cmd).await?,
+                Step::Cmd(Some(cmd)) => {
+                    self.handle_cmd(cmd).await?;
+                    if self.shutdown {
+                        break;
+                    }
+                }
                 Step::Cmd(None) => break,
                 Step::Tick => {}
             }
@@ -808,6 +822,9 @@ impl Node {
             }
             NodeCmd::DropCarrier => {
                 self.on_carrier_lost();
+            }
+            NodeCmd::Shutdown => {
+                self.shutdown = true;
             }
             NodeCmd::Ping { reply } => {
                 if self.carrier.is_none() {
