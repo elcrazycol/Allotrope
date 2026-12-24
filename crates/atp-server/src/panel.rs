@@ -17,6 +17,13 @@ use crate::users::{AuthService, PanelUser};
 
 const PANEL_HTML: &str = include_str!("panel.html");
 
+/// Rustls 0.23 has both ring and aws-lc-rs enabled via dependencies, so a
+/// process-level CryptoProvider must be selected explicitly before any TLS
+/// server/client config is built. We use ring everywhere (same as carriers).
+pub fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 struct PanelState {
     token: String,
     auth: Arc<AuthService>,
@@ -71,6 +78,7 @@ pub fn spawn_panel(
     template: Profile,
     central: Option<Arc<CentralStore>>,
 ) -> Result<()> {
+    ensure_tls_provider();
     let token = resolve_token(token, token_file)?;
     let listen = listen.to_string();
     let state = Arc::new(PanelState {
@@ -540,6 +548,7 @@ pub fn spawn_agent(
     cert: Option<std::path::PathBuf>,
     key: Option<std::path::PathBuf>,
 ) -> Result<()> {
+    ensure_tls_provider();
     let token = resolve_token(token, token_file)?;
     let template = crate::central::sanitize_template_profile(&template);
     let listen = listen.to_string();
@@ -577,6 +586,7 @@ fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<tokio_rustls::
     let key = rustls_pemfile::private_key(&mut key_reader)
         .context("invalid key PEM")?
         .ok_or_else(|| anyhow!("no private key found"))?;
+    ensure_tls_provider();
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)

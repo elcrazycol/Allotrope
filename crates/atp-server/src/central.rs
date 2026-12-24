@@ -948,6 +948,7 @@ pub async fn agent_request(
     token: &str,
     body: Option<&Value>,
 ) -> Result<Value> {
+    crate::panel::ensure_tls_provider();
     let url = base_url.trim_end_matches('/');
     let (scheme, rest) = url
         .split_once("://")
