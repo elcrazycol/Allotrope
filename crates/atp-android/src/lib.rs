@@ -1,23 +1,29 @@
 //! Android JNI bridge for the Allotrope VpnService client.
 //!
 //! Kotlin/Java side: `wtfchan.allotrope.android.AtpNative`
-//!  * `describe(key, carrier)` → JSON with tunnel address/MTU before TUN setup
-//!  * `startSession(fd, key, carrier)` → starts an L3 session on the VPN fd
-//!  * `statusJson()` → current connection state / handshake / RTT
+//!  * `describe(key, carrier, server)` → subscription servers + preview server params
+//!  * `startSession(fd, key, carrier, server)` → starts L3 (resolves Auto if needed)
+//!  * `statusJson()` → connection state / selected server / handshake / RTT
+//!  * `requestPing()` → one encrypted PING/PONG to the active server
+//!  * `startPingAll(key, carrier)` / `pingsJson()` → concurrent probe of every server
 //!  * `stopSession()` → cancels the active session
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use atp_cli::client::{run_l3, L3Options};
-use atp_cli::node::parse_l3_fec;
-use atp_cli::profile::Profile;
+use atp_cli::client::{
+    l3_options_for_server, probe_profile_server, run_l3, select_server_for_connect, L3Options,
+};
+use atp_cli::profile::{Profile, ServerProfile};
 use atp_cli::status::ClientStatus;
 use atp_cli::tun::TunDevice;
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, jstring};
 use jni::JNIEnv;
+use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 struct Current {
     status: Arc<ClientStatus>,
@@ -27,6 +33,44 @@ struct Current {
 fn current_slot() -> &'static Mutex<Option<Current>> {
     static CURRENT: OnceLock<Mutex<Option<Current>>> = OnceLock::new();
     CURRENT.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PingEntry {
+    name: String,
+    host: String,
+    done: bool,
+    rtt_ms: Option<f64>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PingSnapshot {
+    pending: bool,
+    results: Vec<PingEntry>,
+}
+
+struct PingState {
+    generation: u64,
+    snapshot: PingSnapshot,
+}
+
+fn ping_state() -> &'static Mutex<PingState> {
+    static STATE: OnceLock<Mutex<PingState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(PingState {
+            generation: 0,
+            snapshot: PingSnapshot {
+                pending: false,
+                results: Vec::new(),
+            },
+        })
+    })
+}
+
+fn ping_generation() -> &'static AtomicU64 {
+    static GEN: OnceLock<AtomicU64> = OnceLock::new();
+    GEN.get_or_init(|| AtomicU64::new(0))
 }
 
 fn jstring(env: &mut JNIEnv, value: String) -> jstring {
@@ -42,24 +86,60 @@ fn jstr(env: &mut JNIEnv, value: &JString) -> Result<String, String> {
         .map_err(|e| format!("bad string argument: {e}"))
 }
 
-fn describe(key: &str, carrier: Option<&str>) -> Result<String, String> {
+fn parse_carrier(carrier: &str) -> Option<String> {
+    let c = carrier.trim();
+    if c.is_empty() {
+        None
+    } else {
+        Some(c.to_string())
+    }
+}
+
+fn is_auto(selection: &str) -> bool {
+    let s = selection.trim();
+    s.is_empty() || s.eq_ignore_ascii_case("auto") || s == "__auto__"
+}
+
+fn preview_server<'a>(profile: &'a Profile, selection: &str) -> Result<&'a ServerProfile, String> {
+    if is_auto(selection) {
+        profile
+            .first_server()
+            .ok_or_else(|| "subscription has no servers".to_string())
+    } else {
+        profile
+            .server(selection.trim())
+            .ok_or_else(|| format!("unknown server {:?}", selection.trim()))
+    }
+}
+
+fn describe(key: &str, carrier: &str, selection: &str) -> Result<String, String> {
     let profile = Profile::decode(key).map_err(|e| format!("{e:#}"))?;
-    let l3 = profile.l3_profile(carrier).map_err(|e| format!("{e:#}"))?;
-    // Validate carrier args and pubkey now so mistakes surface in the UI.
-    let _ = profile
-        .carrier_args(carrier)
+    let carrier_override = parse_carrier(carrier);
+    let preview = preview_server(&profile, selection)?;
+    let l3 = preview
+        .l3_profile(carrier_override.as_deref())
         .map_err(|e| format!("{e:#}"))?;
-    let _ = profile.pubkey_bytes().map_err(|e| format!("{e:#}"))?;
-    let _ = parse_l3_fec(&l3.fec).map_err(|e| format!("invalid FEC: {e}"))?;
+    let _ = preview
+        .carrier_args(carrier_override.as_deref())
+        .map_err(|e| format!("{e:#}"))?;
+    let _ = preview.pubkey_bytes().map_err(|e| format!("{e:#}"))?;
+    let _ = atp_cli::node::parse_l3_fec(&l3.fec).map_err(|e| format!("invalid FEC: {e}"))?;
+    let servers: Vec<_> = profile
+        .servers
+        .iter()
+        .map(|s| json!({"name": s.name, "host": s.host}))
+        .collect();
     Ok(json!({
         "ok": true,
         "name": profile.name,
+        "servers": servers,
+        "server": l3.name,
         "carrier": l3.carrier,
         "address": l3.address,
         "peer": l3.peer,
         "mtu": l3.mtu,
         "fec": l3.fec,
-        "server": l3.server,
+        "server_input": l3.server,
     })
     .to_string())
 }
@@ -69,32 +149,44 @@ fn status_json() -> String {
     match slot.as_ref() {
         Some(current) => serde_json::to_string(&current.status.snapshot())
             .unwrap_or_else(|_| "{\"state\":\"disconnected\"}".to_string()),
-        None => "{\"state\":\"disconnected\",\"carrier\":\"\",\"handshake_ms\":null,\"rtt_ms\":null,\"ping_pending\":false,\"uptime_secs\":0,\"message\":\"\"}".to_string(),
+        None => "{\"state\":\"disconnected\",\"carrier\":\"\",\"server\":\"\",\"handshake_ms\":null,\"rtt_ms\":null,\"ping_pending\":false,\"uptime_secs\":0,\"message\":\"\"}".to_string(),
     }
 }
 
-fn start_session(fd: jint, key: &str, carrier: Option<&str>) -> Result<(), String> {
+fn pings_json() -> String {
+    let state = ping_state().lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::to_string(&state.snapshot)
+        .unwrap_or_else(|_| "{\"pending\":false,\"results\":[]}".to_string())
+}
+
+fn start_session(fd: jint, key: &str, carrier: &str, selection: &str) -> Result<(), String> {
     if fd < 0 {
         return Err("invalid VPN file descriptor".to_string());
     }
     let profile = Profile::decode(key).map_err(|e| format!("{e:#}"))?;
-    let l3 = profile.l3_profile(carrier).map_err(|e| format!("{e:#}"))?;
-    let carrier_args = profile
-        .carrier_args(carrier)
+    let carrier_override = parse_carrier(carrier);
+    let preview = preview_server(&profile, selection)?;
+    // Validate carrier / pubkey synchronously for fast UI feedback.
+    let _ = preview
+        .carrier_args(carrier_override.as_deref())
         .map_err(|e| format!("{e:#}"))?;
-    let pubkey = profile.pubkey_bytes().map_err(|e| format!("{e:#}"))?;
-    let fec = parse_l3_fec(&l3.fec).map_err(|e| format!("invalid FEC: {e}"))?;
-    let local_ip = l3
-        .address
-        .parse()
-        .map_err(|_| "invalid profile address".to_string())?;
-    let peer_ip = l3
-        .peer
-        .parse()
-        .map_err(|_| "invalid profile peer".to_string())?;
+    let _ = preview.pubkey_bytes().map_err(|e| format!("{e:#}"))?;
+    if let Some(srv) = profile.first_server() {
+        let _ = srv
+            .l3_profile(carrier_override.as_deref())
+            .map_err(|e| format!("{e:#}"))?;
+        let _ = atp_cli::node::parse_l3_fec(&srv.fec).map_err(|e| format!("invalid FEC: {e}"))?;
+    }
 
+    let auto_choice = is_auto(selection) && profile.servers.len() > 1;
     let status = Arc::new(ClientStatus::new());
-    status.set_connecting(&carrier_args.carrier);
+    let default_carrier = preview
+        .effective_carrier(carrier_override.as_deref())
+        .unwrap_or_else(|_| "tls".to_string());
+    status.set_connecting_on(&default_carrier, "");
+    if auto_choice {
+        status.set_message("Выбор сервера…");
+    }
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     {
@@ -108,24 +200,9 @@ fn start_session(fd: jint, key: &str, carrier: Option<&str>) -> Result<(), Strin
         });
     }
 
-    let options = L3Options {
-        server_input: l3.server.clone(),
-        // Resolved inside the worker thread so DNS never blocks the UI.
-        server_addr: "0.0.0.0:0".parse().unwrap(),
-        carrier: carrier_args,
-        server_pub: pubkey,
-        local_ip,
-        peer_ip,
-        netmask: l3.netmask.clone(),
-        mtu: l3.mtu,
-        routes: "none".to_string(),
-        configure: false,
-        auto_ping: false,
-        verbose: false,
-        l3_fec: fec,
-    };
+    let selection = selection.trim().to_string();
+    let carrier_owned = carrier_override.clone();
     let status_worker = status.clone();
-
     std::thread::Builder::new()
         .name("atp-tun".to_string())
         .spawn(move || {
@@ -141,29 +218,36 @@ fn start_session(fd: jint, key: &str, carrier: Option<&str>) -> Result<(), Strin
                 }
             };
             runtime.block_on(async move {
-                let server_input = options.server_input.clone();
-                let resolved = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    tokio::net::lookup_host(&server_input),
+                let chosen = match select_server_for_connect(
+                    &profile,
+                    carrier_owned.as_deref(),
+                    Some(selection.as_str()),
                 )
-                .await;
-                let server_addr = match resolved {
-                    Ok(Ok(mut addrs)) => match addrs.next() {
-                        Some(addr) => addr,
-                        None => {
-                            status_worker
-                                .set_error(format!("cannot resolve {}", options.server_input));
-                            return;
-                        }
-                    },
-                    Ok(Err(e)) => {
-                        status_worker
-                            .set_error(format!("cannot resolve {}: {e}", options.server_input));
+                .await
+                {
+                    Ok(server) => server,
+                    Err(e) => {
+                        status_worker.set_error(format!("{e:#}"));
                         return;
                     }
-                    Err(_) => {
-                        status_worker
-                            .set_error(format!("DNS timeout resolving {}", options.server_input));
+                };
+                if *cancel_rx.borrow() {
+                    status_worker.set_disconnected();
+                    return;
+                }
+                let options: L3Options = match l3_options_for_server(
+                    &chosen,
+                    carrier_owned.as_deref(),
+                    false,
+                    "none",
+                    false,
+                    false,
+                )
+                .await
+                {
+                    Ok(options) => options,
+                    Err(e) => {
+                        status_worker.set_error(format!("{e:#}"));
                         return;
                     }
                 };
@@ -174,9 +258,8 @@ fn start_session(fd: jint, key: &str, carrier: Option<&str>) -> Result<(), Strin
                         return;
                     }
                 };
-                let mut opts = options;
-                opts.server_addr = server_addr;
-                if let Err(e) = run_l3(dev, &opts, Some(cancel_rx), status_worker.clone()).await {
+                if let Err(e) = run_l3(dev, &options, Some(cancel_rx), status_worker.clone()).await
+                {
                     status_worker.set_error(format!("{e:#}"));
                 }
             });
@@ -186,22 +269,108 @@ fn start_session(fd: jint, key: &str, carrier: Option<&str>) -> Result<(), Strin
     Ok(())
 }
 
+fn start_ping_all(key: &str, carrier: &str) -> Result<(), String> {
+    let profile = Profile::decode(key).map_err(|e| format!("{e:#}"))?;
+    let carrier_override = parse_carrier(carrier);
+    let gen = ping_generation().fetch_add(1, Ordering::SeqCst) + 1;
+    {
+        let mut state = ping_state().lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = gen;
+        state.snapshot = PingSnapshot {
+            pending: true,
+            results: profile
+                .servers
+                .iter()
+                .map(|s| PingEntry {
+                    name: s.name.clone(),
+                    host: s.host.clone(),
+                    done: false,
+                    rtt_ms: None,
+                    error: None,
+                })
+                .collect(),
+        };
+    }
+
+    std::thread::Builder::new()
+        .name("atp-ping-all".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(_) => {
+                    let mut state = ping_state().lock().unwrap_or_else(|e| e.into_inner());
+                    if state.generation == gen {
+                        state.snapshot.pending = false;
+                    }
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let mut set: JoinSet<(usize, Result<f64, String>)> = JoinSet::new();
+                for (idx, server) in profile.servers.iter().cloned().enumerate() {
+                    let carrier = carrier_override.clone();
+                    set.spawn(async move {
+                        let result = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            probe_profile_server(&server, carrier.as_deref()),
+                        )
+                        .await;
+                        let mapped = match result {
+                            Ok(Ok(ms)) => Ok(ms),
+                            Ok(Err(e)) => Err(format!("{e:#}")),
+                            Err(_) => Err("ping timeout".to_string()),
+                        };
+                        (idx, mapped)
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    let Ok((idx, result)) = joined else {
+                        continue;
+                    };
+                    let mut state = ping_state().lock().unwrap_or_else(|e| e.into_inner());
+                    if state.generation != gen {
+                        continue;
+                    }
+                    if let Some(entry) = state.snapshot.results.get_mut(idx) {
+                        entry.done = true;
+                        match result {
+                            Ok(ms) => {
+                                entry.rtt_ms = Some(ms);
+                                entry.error = None;
+                            }
+                            Err(e) => {
+                                entry.rtt_ms = None;
+                                entry.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                let mut state = ping_state().lock().unwrap_or_else(|e| e.into_inner());
+                if state.generation == gen {
+                    state.snapshot.pending = false;
+                }
+            });
+        })
+        .map_err(|e| format!("cannot spawn ping thread: {e}"))?;
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_describe(
     mut env: JNIEnv,
     _class: JClass,
     key: JString,
     carrier: JString,
+    server: JString,
 ) -> jstring {
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let key = jstr(&mut env, &key)?;
         let carrier = jstr(&mut env, &carrier)?;
-        let carrier = if carrier.trim().is_empty() {
-            None
-        } else {
-            Some(carrier.as_str())
-        };
-        describe(&key, carrier)
+        let server = jstr(&mut env, &server)?;
+        describe(&key, &carrier, &server)
     }));
     let json = match out {
         Ok(Ok(json)) => json,
@@ -218,16 +387,13 @@ pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_startSession(
     fd: jint,
     key: JString,
     carrier: JString,
+    server: JString,
 ) -> jstring {
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let key = jstr(&mut env, &key)?;
         let carrier = jstr(&mut env, &carrier)?;
-        let carrier = if carrier.trim().is_empty() {
-            None
-        } else {
-            Some(carrier.as_str())
-        };
-        start_session(fd, &key, carrier)
+        let server = jstr(&mut env, &server)?;
+        start_session(fd, &key, &carrier, &server)
     }));
     let json = match out {
         Ok(Ok(())) => json!({"ok": true}).to_string(),
@@ -261,6 +427,39 @@ pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_requestPing(
             current.status.request_ping();
         }
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_startPingAll(
+    mut env: JNIEnv,
+    _class: JClass,
+    key: JString,
+    carrier: JString,
+) -> jstring {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let key = jstr(&mut env, &key)?;
+        let carrier = jstr(&mut env, &carrier)?;
+        start_ping_all(&key, &carrier)
+    }));
+    let json = match out {
+        Ok(Ok(())) => json!({"ok": true}).to_string(),
+        Ok(Err(error)) => json!({"ok": false, "error": error}).to_string(),
+        Err(_) => json!({"ok": false, "error": "native panic"}).to_string(),
+    };
+    jstring(&mut env, json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_wtfchan_allotrope_android_AtpNative_pingsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let out = std::panic::catch_unwind(pings_json);
+    let json = match out {
+        Ok(json) => json,
+        Err(_) => json!({"pending": false, "results": []}).to_string(),
+    };
+    jstring(&mut env, json)
 }
 
 #[no_mangle]

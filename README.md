@@ -33,6 +33,26 @@ curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/i
 
 Исходник установщика: [`scripts/install.sh`](scripts/install.sh). Скрипт идемпотентен: повторный запуск обновляет бинарник/юниты, сохраняя seed и сертификат.
 
+## Несколько серверов в одном ключе
+
+Один ключ подписки `ATP1-…` может содержать несколько серверов с именами. Объединить ключи с разных VPS:
+
+```bash
+# в atp из релиза или собранном локально
+./target/release/atp profile-merge --name "Мои серверы" --output my-subscription.txt server1.txt server2.txt server3.txt
+```
+
+Старые одиночные ключи (`v1`) тоже принимаются и автоматически превращаются в подписку из одного сервера. Одинаковые серверы при слиянии дублируются один раз, совпадающие имена получают суффикс ` 2`, ` 3`.
+
+В Android- и macOS-клиентах:
+- над переключателем показывается текущий сервер (или `Авто · <выбранный>`);
+- тап по названию открывает минималистичный список: **Авто** сверху и сервера по порядку с пингом;
+- кнопка **«Пропинговать все»** параллельно проверяет все серверы (шифрованный ATP PING/PONG);
+- выбранный сервер запоминается; **Авто** при подключении выбирает сервер с наименьшим пингом;
+- смена сервера на лету перезапускает туннель на выбранном сервере.
+
+Команда слияния доступна в `atp` из релиза `v0.2.0+`; ключи, созданные старым установщиком, полностью совместимы.
+
 ## Идея
 
 Одно зашифрованное ядро туннеля и сменные **носители** с легитимными «легендами»: TLS 1.3 + WebSocket/HTTPS с decoy-сайтом (M2), WebRTC-звонок (DTLS-SRTP поверх UDP) для игр и голоса (M3), HTTP/3 (QUIC), CDN-фронт и аварийный низкоскоростной канал (позже).
@@ -45,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/elcrazycol/Allotrope/main/scripts/i
 | **M1** Ядро + plain UDP PoC | ✅ OSH (X25519+ML-KEM-768), AEAD-кадры, anti-replay, RS-FEC, надёжные потоки (ACK/SACK, ARQ, NewReno), CLI `ping`/`echo`/`bench` |
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
 | **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
-| **M4** Пул, auto-select, миграция | ⏳ |
+| **M4** Мульти-серверы, auto-select, миграция | 🟡 несколько серверов в одном ключе `ATP1-…`: выбор сервера и «Авто» по лучшему пингу в Android/macOS, пинг всех серверов, `atp profile-merge`; пул/миграция сессий — дальше |
 | **M5** TUN-клиенты Windows/macOS/Android | 🟡 macOS menu-bar клиент и Android VpnService-клиент готовы (`clients/macos`, `clients/android`), L3 data plane + FEC, `atp tun`; остался Windows Wintun |
 | **M6** QUIC/CDN/survival | ⏳ |
 

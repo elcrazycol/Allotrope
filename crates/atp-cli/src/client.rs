@@ -15,12 +15,15 @@ use atp_core::crypto::IdentityVerifier;
 use atp_core::osh::{OshClient, OshEstablished, OshResumeClient};
 use atp_core::session::{Inbound, Session};
 use atp_core::stream::{decode_ack_payload, StreamSender};
+use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 use crate::node::{
     bridge_tcp_stream, L3FecConfig, Node, NodeConfig, NodeEvent, NodeHandle, NodeRole,
 };
+use crate::profile::{Profile, ServerProfile};
 use crate::proxy_proto;
 use crate::status::ClientStatus;
 use crate::tun::TunDevice;
@@ -782,9 +785,183 @@ async fn handle_socks_connection(
     Ok(())
 }
 
+/// Result of probing one server with an OSH handshake + encrypted ATP PING.
+#[derive(Clone, Debug, Serialize)]
+pub struct ServerPing {
+    pub name: String,
+    pub host: String,
+    pub rtt_ms: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// One full OSH handshake + encrypted ATP PING/PONG against an endpoint.
+/// Prints nothing and returns the measured RTT in milliseconds.
+pub async fn probe_endpoint(
+    server_input: &str,
+    server_addr: SocketAddr,
+    opts: &CarrierArgs,
+    server_pub: [u8; 32],
+) -> Result<f64> {
+    let mut conn = connect(server_input, server_addr, opts, server_pub).await?;
+    let cookie = 0x5052_4f42_455f_3031u64.to_be_bytes();
+    let frame = conn.session.seal_ping(&cookie)?;
+    let started = Instant::now();
+    conn.carrier
+        .send(KIND_FRAME, &frame)
+        .await
+        .context("failed to send probe PING")?;
+    let deadline = started + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("probe PING timed out");
+        }
+        let recv = tokio::time::timeout(remaining, conn.carrier.recv())
+            .await
+            .map_err(|_| anyhow!("probe PING timed out"))?
+            .context("probe carrier recv failed")?;
+        let Some((kind, payload)) = recv else {
+            bail!("carrier closed during probe");
+        };
+        if kind != KIND_FRAME {
+            continue;
+        }
+        let events = conn
+            .session
+            .open_frame(&payload)
+            .context("probe PONG decrypt failed")?;
+        for event in events {
+            if let Inbound::Pong(pong) = event {
+                if pong == cookie {
+                    return Ok(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+    }
+}
+
+/// Probe one server from a subscription profile (DNS + carrier + OSH + PING).
+pub async fn probe_profile_server(
+    server: &ServerProfile,
+    carrier_override: Option<&str>,
+) -> Result<f64> {
+    let args = server.carrier_args(carrier_override)?;
+    let l3 = server.l3_profile(carrier_override)?;
+    let pubkey = server.pubkey_bytes()?;
+    let resolved =
+        tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host(&l3.server))
+            .await
+            .map_err(|_| anyhow!("DNS timeout for {}", l3.server))?
+            .with_context(|| format!("cannot resolve {}", l3.server))?;
+    let addr = resolved
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no addresses resolved for {}", l3.server))?;
+    probe_endpoint(&l3.server, addr, &args, pubkey).await
+}
+
+/// Probe all servers of a subscription concurrently (order preserved).
+pub async fn ping_all_servers(
+    profile: &Profile,
+    carrier_override: Option<&str>,
+) -> Vec<ServerPing> {
+    let servers = profile.servers.clone();
+    let carrier = carrier_override.map(|s| s.to_string());
+    let mut set: JoinSet<(usize, std::result::Result<f64, String>)> = JoinSet::new();
+    for (idx, server) in servers.iter().cloned().enumerate() {
+        let carrier = carrier.clone();
+        set.spawn(async move {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                probe_profile_server(&server, carrier.as_deref()),
+            )
+            .await;
+            let mapped = match result {
+                Ok(Ok(ms)) => Ok(ms),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(_) => Err("ping timeout".to_string()),
+            };
+            (idx, mapped)
+        });
+    }
+    let mut out: Vec<Option<ServerPing>> = vec![None; servers.len()];
+    while let Some(joined) = set.join_next().await {
+        let Ok((idx, result)) = joined else {
+            continue;
+        };
+        let server = &servers[idx];
+        out[idx] = Some(match result {
+            Ok(ms) => ServerPing {
+                name: server.name.clone(),
+                host: server.host.clone(),
+                rtt_ms: Some(ms),
+                error: None,
+            },
+            Err(e) => ServerPing {
+                name: server.name.clone(),
+                host: server.host.clone(),
+                rtt_ms: None,
+                error: Some(e),
+            },
+        });
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.unwrap_or_else(|| ServerPing {
+                name: servers[i].name.clone(),
+                host: servers[i].host.clone(),
+                rtt_ms: None,
+                error: Some("probe cancelled".to_string()),
+            })
+        })
+        .collect()
+}
+
+/// Pick the server to connect to.
+///
+/// `selection`: `None`/empty/`auto`/`__auto__` = probe all servers and pick the
+/// lowest RTT (first server if all probes fail or only one server exists);
+/// otherwise exact server display name from the subscription.
+pub async fn select_server_for_connect(
+    profile: &Profile,
+    carrier_override: Option<&str>,
+    selection: Option<&str>,
+) -> Result<ServerProfile> {
+    let sel = selection.map(str::trim).unwrap_or("");
+    let is_auto = sel.is_empty() || sel.eq_ignore_ascii_case("auto") || sel == "__auto__";
+    if !is_auto {
+        return profile
+            .server(sel)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown server {sel:?} in subscription"));
+    }
+    if let Some(only) = profile.servers.first() {
+        if profile.servers.len() == 1 {
+            return Ok(only.clone());
+        }
+    }
+    if profile.servers.is_empty() {
+        bail!("subscription has no servers");
+    }
+    let results = ping_all_servers(profile, carrier_override).await;
+    let mut best: Option<(usize, f64)> = None;
+    for (idx, res) in results.iter().enumerate() {
+        if let Some(ms) = res.rtt_ms {
+            if best.is_none_or(|(_, best_ms)| ms < best_ms) {
+                best = Some((idx, ms));
+            }
+        }
+    }
+    let chosen_idx = best.map(|(i, _)| i).unwrap_or(0);
+    Ok(profile.servers[chosen_idx].clone())
+}
+
 /// Everything needed to bring up an L3 tunnel over one carrier.
 #[derive(Clone, Debug)]
 pub struct L3Options {
+    /// Selected server display name (shown in clients/status).
+    pub server_name: String,
     pub server_input: String,
     pub server_addr: SocketAddr,
     pub carrier: CarrierArgs,
@@ -804,6 +981,55 @@ pub struct L3Options {
     pub l3_fec: Option<L3FecConfig>,
 }
 
+/// Build [`L3Options`] for one chosen server of a subscription (DNS resolve included).
+#[allow(clippy::too_many_arguments)]
+pub async fn l3_options_for_server(
+    server: &ServerProfile,
+    carrier_override: Option<&str>,
+    configure: bool,
+    routes: &str,
+    auto_ping: bool,
+    verbose: bool,
+) -> Result<L3Options> {
+    let args = server.carrier_args(carrier_override)?;
+    let l3 = server.l3_profile(carrier_override)?;
+    let pubkey = server.pubkey_bytes()?;
+    let l3_fec = crate::node::parse_l3_fec(&l3.fec).map_err(|e| anyhow!("invalid FEC: {e}"))?;
+    let local_ip: Ipv4Addr = l3
+        .address
+        .parse()
+        .with_context(|| format!("invalid profile address {}", l3.address))?;
+    let peer_ip: Ipv4Addr = l3
+        .peer
+        .parse()
+        .with_context(|| format!("invalid profile peer {}", l3.peer))?;
+    let resolved =
+        tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host(&l3.server))
+            .await
+            .map_err(|_| anyhow!("DNS timeout resolving {}", l3.server))?
+            .with_context(|| format!("cannot resolve {}", l3.server))?;
+    let server_addr = resolved
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no addresses resolved for {}", l3.server))?;
+    Ok(L3Options {
+        server_name: l3.name,
+        server_input: l3.server,
+        server_addr,
+        carrier: args,
+        server_pub: pubkey,
+        local_ip,
+        peer_ip,
+        netmask: l3.netmask,
+        mtu: l3.mtu,
+        routes: routes.to_string(),
+        configure,
+        auto_ping,
+        verbose,
+        l3_fec,
+    })
+}
+
 /// Run an L3 tunnel over an already-opened TUN device.
 ///
 /// Updates `status` (connecting → connected, live RTT, errors) and stops
@@ -818,7 +1044,7 @@ pub async fn run_l3(
         bail!("L3 tunnel requires `tls` or `media` carrier");
     }
     let ifname = dev.name().to_string();
-    status.set_connecting(&opts.carrier.carrier);
+    status.set_connecting_on(&opts.carrier.carrier, &opts.server_name);
 
     let conn = match connect(
         &opts.server_input,
@@ -1062,6 +1288,7 @@ pub async fn run_tun(
     let dev = crate::tun::open_tun()
         .context("failed to open TUN device (run as root / administrator)")?;
     let options = L3Options {
+        server_name: server_input.to_string(),
         server_input: server_input.to_string(),
         server_addr,
         carrier: opts.clone(),

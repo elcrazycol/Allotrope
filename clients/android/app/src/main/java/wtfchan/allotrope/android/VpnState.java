@@ -3,6 +3,7 @@ package wtfchan.allotrope.android;
 /** In-process state shared between AtpVpnService and MainActivity. */
 final class VpnState {
     static volatile String state = "disconnected"; // disconnected | connecting | connected | error
+    static volatile String server = "";
     static volatile double rttMs = -1;
     static volatile double handshakeMs = -1;
     static volatile boolean pingPending = false;
@@ -12,6 +13,7 @@ final class VpnState {
 
     static void set(String state, double rttMs, double handshakeMs, String message) {
         VpnState.state = state;
+        VpnState.server = "";
         VpnState.rttMs = rttMs;
         VpnState.handshakeMs = handshakeMs;
         VpnState.pingPending = false;

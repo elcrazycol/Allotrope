@@ -1,12 +1,14 @@
 package wtfchan.allotrope.android;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.VpnService;
 import android.os.Bundle;
@@ -17,6 +19,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -27,21 +30,32 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public class MainActivity extends Activity {
     private static final int REQ_VPN = 1001;
 
+    private static final String SELECTION_AUTO = "__auto__";
+    private static final String PREF_SERVER = "server";
+
     private static final int COLOR_BG = 0xFF0B0F14;
     private static final int COLOR_TEXT = 0xFFF2F5F9;
+    private static final int COLOR_TEXT_SOFT = 0xFFC3CDDC;
     private static final int COLOR_SECONDARY = 0xFF8A94A6;
     private static final int COLOR_ACCENT = 0xFF4F8CFF;
     private static final int COLOR_ERROR = 0xFFFF6B6B;
     private static final int COLOR_FIELD_BG = 0xFF111823;
     private static final int COLOR_FIELD_STROKE = 0xFF1E293B;
     private static final int COLOR_SEGMENT_SELECTED = 0xFF1F2A3A;
+    private static final int COLOR_ROW_SELECTED = 0xFF1A2433;
+    private static final int COLOR_PANEL = 0xFF111823;
 
     private static final String[] PROTOCOL_LABELS = {"Как в ключе", "TLS", "Media"};
     private static final String[] PROTOCOL_VALUES = {"", "tls", "media"};
@@ -51,6 +65,7 @@ public class MainActivity extends Activity {
 
     private LinearLayout mainScreen;
     private LinearLayout setupScreen;
+    private TextView serverView;
     private ToggleView toggle;
     private TextView statusView;
     private TextView pingView;
@@ -64,6 +79,30 @@ public class MainActivity extends Activity {
 
     private String carrierChoice = "";
     private boolean editingSetup = false;
+
+    // Server catalog + picker state.
+    private String[] serverNames = new String[0];
+    private String subscriptionName = "";
+    private Dialog serverDialog;
+    private TextView pingAllButton;
+    private final List<ServerRow> serverRowsList = new ArrayList<>();
+    private final Map<String, PingInfo> serverPings = new HashMap<>();
+    private boolean serverPingsPending = false;
+
+    private static final class PingInfo {
+        boolean done;
+        double rttMs = -1;
+        String error = "";
+    }
+
+    private static final class ServerRow {
+        String value;
+        boolean isAuto;
+        LinearLayout root;
+        TextView name;
+        TextView ping;
+        TextView check;
+    }
 
     private final Runnable uiTick = new Runnable() {
         @Override
@@ -95,8 +134,15 @@ public class MainActivity extends Activity {
         if (storedKey().isEmpty()) {
             showSetup(false);
         } else {
+            loadCatalog();
             showMain();
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        dismissServerDialog();
+        super.onDestroy();
     }
 
     private int dp(float value) {
@@ -105,6 +151,10 @@ public class MainActivity extends Activity {
 
     private Typeface medium() {
         return Typeface.create("sans-serif-medium", Typeface.NORMAL);
+    }
+
+    private Typeface regular() {
+        return Typeface.create("sans-serif", Typeface.NORMAL);
     }
 
     private GradientDrawable rounded(int color, float radiusDp) {
@@ -137,8 +187,25 @@ public class MainActivity extends Activity {
         mainScreen.setOrientation(LinearLayout.VERTICAL);
         mainScreen.setGravity(Gravity.CENTER);
 
+        serverView = new TextView(this);
+        serverView.setTextColor(COLOR_TEXT_SOFT);
+        serverView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        serverView.setTypeface(medium());
+        serverView.setGravity(Gravity.CENTER);
+        serverView.setMaxLines(1);
+        serverView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        serverView.setMaxWidth(dp(300));
+        serverView.setPadding(dp(16), dp(8), dp(16), dp(8));
+        serverView.setBackgroundResource(rippleBackground());
+        serverView.setClickable(true);
+        serverView.setFocusable(true);
+        serverView.setContentDescription("Выбрать сервер");
+        serverView.setOnClickListener(v -> showServerDialog());
+        mainScreen.addView(serverView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         toggle = new ToggleView(this);
-        mainScreen.addView(toggle, new LinearLayout.LayoutParams(dp(168), dp(92)));
+        mainScreen.addView(toggle, lp(dp(168), dp(92), 8));
         toggle.setListener(checked -> {
             if (checked) {
                 beginConnect();
@@ -363,7 +430,7 @@ public class MainActivity extends Activity {
             TextView option = protocolViews[i];
             boolean selected = PROTOCOL_VALUES[i].equals(carrierChoice);
             option.setTextColor(selected ? COLOR_TEXT : COLOR_SECONDARY);
-            option.setTypeface(selected ? medium() : Typeface.create("sans-serif", Typeface.NORMAL));
+            option.setTypeface(selected ? medium() : regular());
             if (selected) {
                 option.setBackground(rounded(COLOR_SEGMENT_SELECTED, 10));
             } else {
@@ -403,6 +470,80 @@ public class MainActivity extends Activity {
         return prefs.getString("carrier", "");
     }
 
+    private String storedServer() {
+        String value = prefs.getString(PREF_SERVER, SELECTION_AUTO);
+        return value == null ? SELECTION_AUTO : value;
+    }
+
+    private boolean isAutoSelection(String value) {
+        return value == null
+                || value.isEmpty()
+                || SELECTION_AUTO.equals(value)
+                || "auto".equalsIgnoreCase(value);
+    }
+
+    /** Load the server list of the current key and drop a stale saved selection. */
+    private void loadCatalog() {
+        serverNames = new String[0];
+        subscriptionName = "";
+        String key = storedKey();
+        if (key.isEmpty()) {
+            return;
+        }
+        try {
+            JSONObject result = new JSONObject(
+                    AtpNative.describe(key, storedCarrier(), SELECTION_AUTO));
+            if (!result.optBoolean("ok", false)) {
+                return;
+            }
+            subscriptionName = result.optString("name", "");
+            JSONArray array = result.optJSONArray("servers");
+            if (array != null) {
+                List<String> names = new ArrayList<>();
+                for (int i = 0; i < array.length(); i++) {
+                    JSONObject item = array.optJSONObject(i);
+                    if (item == null) {
+                        continue;
+                    }
+                    String name = item.optString("name", "");
+                    if (!name.isEmpty()) {
+                        names.add(name);
+                    }
+                }
+                serverNames = names.toArray(new String[0]);
+            }
+            String selection = storedServer();
+            if (!isAutoSelection(selection)) {
+                boolean found = false;
+                for (String name : serverNames) {
+                    if (name.equals(selection)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    prefs.edit().putString(PREF_SERVER, SELECTION_AUTO).apply();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String currentServerLabel() {
+        if (serverNames.length == 1) {
+            return serverNames[0];
+        }
+        String selection = storedServer();
+        if (!isAutoSelection(selection)) {
+            return selection;
+        }
+        String current = VpnState.server;
+        if (current != null && !current.isEmpty()) {
+            return "Авто · " + current;
+        }
+        return "Авто";
+    }
+
     private void showSetup(boolean editing) {
         editingSetup = editing;
         mainScreen.setVisibility(View.GONE);
@@ -439,7 +580,8 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            JSONObject result = new JSONObject(AtpNative.describe(key, carrierChoice));
+            JSONObject result = new JSONObject(
+                    AtpNative.describe(key, carrierChoice, SELECTION_AUTO));
             if (!result.optBoolean("ok", false)) {
                 showSetupError(result.optString("error", "Некорректный ключ подписки"));
                 return;
@@ -452,6 +594,7 @@ public class MainActivity extends Activity {
                 .putString("key", key)
                 .putString("carrier", carrierChoice)
                 .apply();
+        loadCatalog();
         if (VpnState.isActive()) {
             sendStopIntent();
         }
@@ -513,6 +656,284 @@ public class MainActivity extends Activity {
         updateUi();
     }
 
+    // -----------------------------------------------------------------------
+    // Server picker
+    // -----------------------------------------------------------------------
+
+    private void showServerDialog() {
+        if (storedKey().isEmpty()) {
+            showSetup(false);
+            return;
+        }
+        loadCatalog();
+        dismissServerDialog();
+        serverRowsList.clear();
+        serverPings.clear();
+        serverPingsPending = false;
+
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        FrameLayout root = new FrameLayout(this);
+        root.setPadding(dp(14), dp(14), dp(14), dp(22));
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(rounded(COLOR_PANEL, 22, COLOR_FIELD_STROKE));
+        panel.setPadding(dp(14), dp(12), dp(14), dp(14));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        String titleText = "Сервер";
+        if (serverNames.length > 1) {
+            titleText = "Сервер · " + serverNames.length;
+        }
+        title.setText(titleText);
+        title.setTextColor(COLOR_SECONDARY);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        title.setTypeface(medium());
+        title.setPadding(dp(6), dp(4), 0, dp(4));
+        header.addView(title, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        pingAllButton = new TextView(this);
+        pingAllButton.setText("Пропинговать все");
+        pingAllButton.setTextColor(COLOR_ACCENT);
+        pingAllButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        pingAllButton.setTypeface(medium());
+        pingAllButton.setPadding(dp(10), dp(8), dp(10), dp(8));
+        pingAllButton.setBackgroundResource(rippleBackground());
+        pingAllButton.setClickable(true);
+        pingAllButton.setFocusable(true);
+        pingAllButton.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            triggerPingAll();
+        });
+        header.addView(pingAllButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        panel.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(rows, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+
+        addServerRow(rows, "Авто", SELECTION_AUTO, true);
+        for (String name : serverNames) {
+            addServerRow(rows, name, name, false);
+        }
+        int maxHeight = Math.round(getResources().getDisplayMetrics().heightPixels * 0.52f);
+        int estimated = dp(54) * (serverNames.length + 1);
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                estimated > maxHeight ? maxHeight : LinearLayout.LayoutParams.WRAP_CONTENT);
+        scrollParams.topMargin = dp(4);
+        panel.addView(scroll, scrollParams);
+
+        root.addView(panel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        dialog.setContentView(root);
+
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.width = WindowManager.LayoutParams.MATCH_PARENT;
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            params.gravity = Gravity.BOTTOM;
+            params.dimAmount = 0.6f;
+            window.setAttributes(params);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        dialog.setOnDismissListener(d -> {
+            if (serverDialog == dialog) {
+                serverDialog = null;
+                pingAllButton = null;
+                serverRowsList.clear();
+            }
+        });
+        serverDialog = dialog;
+        dialog.show();
+        updateServerDialog();
+        triggerPingAll();
+    }
+
+    private void addServerRow(LinearLayout parent, String label, String value, boolean isAuto) {
+        ServerRow row = new ServerRow();
+        row.value = value;
+        row.isAuto = isAuto;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        root.setGravity(Gravity.CENTER_VERTICAL);
+        root.setPadding(dp(12), dp(11), dp(10), dp(11));
+        root.setClickable(true);
+        root.setFocusable(true);
+        root.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            selectServer(value);
+        });
+        row.root = root;
+
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextColor(COLOR_TEXT_SOFT);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.name = name;
+        root.addView(name, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView ping = new TextView(this);
+        ping.setTextColor(COLOR_SECONDARY);
+        ping.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        ping.setTypeface(Typeface.MONOSPACE);
+        ping.setGravity(Gravity.END);
+        ping.setPadding(dp(8), 0, dp(8), 0);
+        row.ping = ping;
+        root.addView(ping, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView check = new TextView(this);
+        check.setTextColor(COLOR_ACCENT);
+        check.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        check.setTypeface(medium());
+        check.setGravity(Gravity.CENTER);
+        row.check = check;
+        root.addView(check, new LinearLayout.LayoutParams(dp(22), dp(26)));
+
+        parent.addView(root, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        serverRowsList.add(row);
+    }
+
+    private void triggerPingAll() {
+        if (storedKey().isEmpty()) {
+            return;
+        }
+        try {
+            JSONObject result = new JSONObject(
+                    AtpNative.startPingAll(storedKey(), storedCarrier()));
+            if (result.optBoolean("ok", false)) {
+                serverPingsPending = true;
+                serverPings.clear();
+                updateServerDialog();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void updateServerDialog() {
+        if (serverDialog == null || !serverDialog.isShowing()) {
+            return;
+        }
+        Map<String, PingInfo> pings = new HashMap<>();
+        boolean pending = false;
+        try {
+            JSONObject snapshot = new JSONObject(AtpNative.pingsJson());
+            pending = snapshot.optBoolean("pending", false);
+            JSONArray results = snapshot.optJSONArray("results");
+            if (results != null) {
+                for (int i = 0; i < results.length(); i++) {
+                    JSONObject item = results.optJSONObject(i);
+                    if (item == null) {
+                        continue;
+                    }
+                    PingInfo info = new PingInfo();
+                    info.done = item.optBoolean("done", false);
+                    info.rttMs = item.isNull("rtt_ms") ? -1 : item.optDouble("rtt_ms", -1);
+                    info.error = item.isNull("error") ? "" : item.optString("error", "");
+                    pings.put(item.optString("name", ""), info);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        serverPings.clear();
+        serverPings.putAll(pings);
+        serverPingsPending = pending;
+
+        String selection = storedServer();
+        for (ServerRow row : serverRowsList) {
+            boolean selected = row.isAuto ? isAutoSelection(selection) : row.value.equals(selection);
+            row.name.setTextColor(selected ? COLOR_TEXT : COLOR_TEXT_SOFT);
+            row.name.setTypeface(selected ? medium() : regular());
+            row.check.setText(selected ? "✓" : "");
+            if (selected) {
+                row.root.setBackground(rounded(COLOR_ROW_SELECTED, 12));
+            } else {
+                row.root.setBackground(null);
+            }
+            if (row.isAuto) {
+                row.ping.setVisibility(View.GONE);
+            } else {
+                row.ping.setVisibility(View.VISIBLE);
+                PingInfo info = pings.get(row.value);
+                String text;
+                if (info == null || !info.done) {
+                    text = pending ? "…" : "—";
+                } else if (info.rttMs > 0) {
+                    text = String.format(Locale.US, "%.0f мс", info.rttMs);
+                } else {
+                    text = "—";
+                }
+                row.ping.setText(text);
+            }
+        }
+        if (pingAllButton != null) {
+            pingAllButton.setText(pending ? "Пинг…" : "Пропинговать все");
+            pingAllButton.setEnabled(!pending);
+            pingAllButton.setAlpha(pending ? 0.55f : 1f);
+        }
+    }
+
+    private void dismissServerDialog() {
+        if (serverDialog != null) {
+            try {
+                serverDialog.dismiss();
+            } catch (Exception ignored) {
+            }
+            serverDialog = null;
+        }
+        pingAllButton = null;
+        serverRowsList.clear();
+    }
+
+    private void selectServer(String value) {
+        prefs.edit().putString(PREF_SERVER, value).apply();
+        boolean wasActive = VpnState.isActive();
+        dismissServerDialog();
+        updateUi();
+        if (wasActive) {
+            reconnectToSelectedServer();
+        }
+    }
+
+    /** Stop the current VPN session and connect again using the newly selected server. */
+    private void reconnectToSelectedServer() {
+        sendStopIntent();
+        final int[] attempts = {0};
+        Runnable wait = new Runnable() {
+            @Override
+            public void run() {
+                if (VpnState.isActive() && attempts[0] < 30) {
+                    attempts[0]++;
+                    handler.postDelayed(this, 120);
+                    return;
+                }
+                if (!VpnState.isActive() && !storedKey().isEmpty()) {
+                    beginConnect();
+                }
+            }
+        };
+        handler.postDelayed(wait, 150);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -528,6 +949,10 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (serverDialog != null && serverDialog.isShowing()) {
+            dismissServerDialog();
+            return;
+        }
         if (setupScreen.getVisibility() == View.VISIBLE && editingSetup) {
             showMain();
             return;
@@ -552,6 +977,7 @@ public class MainActivity extends Activity {
         if (mainScreen.getVisibility() != View.VISIBLE) {
             return;
         }
+        serverView.setText(currentServerLabel() + "  ▾");
         String state = VpnState.state;
         boolean active = VpnState.isActive();
         if (toggle.isChecked() != active) {
@@ -570,7 +996,9 @@ public class MainActivity extends Activity {
             errorView.setVisibility(View.GONE);
         } else if ("connecting".equals(state)) {
             String message = VpnState.message;
-            if (message != null && !message.isEmpty() && !"connecting".equals(message)) {
+            if (message != null && message.contains("Выбор сервера")) {
+                statusView.setText("Выбор сервера…");
+            } else if (message != null && !message.isEmpty() && !"connecting".equals(message)) {
                 statusView.setText("Переподключение…");
             } else {
                 statusView.setText("Подключение…");
@@ -588,5 +1016,6 @@ public class MainActivity extends Activity {
             pingView.setVisibility(View.GONE);
             errorView.setVisibility(View.GONE);
         }
+        updateServerDialog();
     }
 }

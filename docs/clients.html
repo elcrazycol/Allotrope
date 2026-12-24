@@ -50,6 +50,22 @@
     <div class="code-wrap"><pre><code>sudo cat /etc/allotrope/subscription.txt</code></pre></div>
     <div class="note"><b>Как перенести ключ на телефон:</b> проще всего скопировать строку на компьютере и отправить себе в «Избранное» Telegram/Saved Messages, затем скопировать её на телефоне. В Android-клиенте есть кнопка буфера обмена — вставлять вручную не обязательно.</div>
 
+    <h2 id="multi">Несколько серверов в одном ключе</h2>
+    <p>Один ключ <code>ATP1-…</code> может содержать несколько серверов с именами (подробнее о слиянии — в <a href="server.html#merge">инструкции по установке</a>). Клиенты поддерживают режим <b>«Авто»</b> и ручной выбор сервера.</p>
+    <div class="figure-row">
+      <figure class="figure"><img src="img/phone-main-multi.png" alt="Название сервера над переключателем"><figcaption>Над переключателем — текущий сервер; тап открывает список</figcaption></figure>
+      <figure class="figure"><img src="img/phone-server-picker.png" alt="Список серверов с пингом"><figcaption>«Авто» сверху, сервера с пингом, кнопка «Пропинговать все»</figcaption></figure>
+    </div>
+    <ul>
+      <li>Тап по названию сервера над переключателем открывает минималистичный нижний лист: <b>«Авто»</b> и ниже все сервера из ключа.</li>
+      <li>Кнопка <b>«Пропинговать все»</b> (а также открытие списка) параллельно отправляет шифрованный ATP PING/PONG каждому серверу и показывает RTT в миллисекундах; повторное нажатие обновляет замеры.</li>
+      <li>Выбранный сервер или «Авто» запоминается и переживает перезапуск приложения. В режиме «Авто» при подключении выбирается сервер с минимальным пингом; в статусе видно, какой сервер выбран: <code>Авто · Нидерланды</code>.</li>
+      <li>Если сменить сервер при уже включённом VPN, клиент сам перезапустит туннель на новом сервере.</li>
+      <li>На macOS строка сервера в поповере открывает такое же меню: «Пропинговать все», «Авто», сервера с пингом.</li>
+    </ul>
+    <p>Объединить ключи разных VPS в один:</p>
+    <div class="code-wrap"><pre><code>atp profile-merge --name "Мои серверы" --output my-subscription.txt server1.txt server2.txt</code></pre></div>
+
     <h2 id="android">Android</h2>
     <p>Клиент — обычный <code>VpnService</code> без root. Поддерживает оба носителя (TLS/WS и Media), DNS <code>1.1.1.1</code>, защиту от утечки IPv6, переподключение и виджет 1×1.</p>
     <p><a class="btn btn-primary" href="https://github.com/elcrazycol/Allotrope/releases/latest/download/allotrope-android.apk">Скачать APK ↗</a> <span style="color:var(--muted);font-size:13px;margin-left:8px">Android 8.0+ (API 26), arm64-v8a</span></p>

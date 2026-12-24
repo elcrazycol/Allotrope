@@ -10,6 +10,62 @@ struct MenuBarView: View {
         Bundle.main.url(forResource: "logo", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
     }
 
+    @ViewBuilder
+    private var serverPicker: some View {
+        if model.servers.count <= 1 {
+            HStack(spacing: 6) {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text(model.servers.isEmpty ? model.currentServerLabel : model.servers[0].name)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if model.pingingAll {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 2)
+        } else {
+            Menu {
+                Button {
+                    model.pingAll()
+                } label: {
+                    Label(model.pingingAll ? "Пинг…" : "Пропинговать все", systemImage: "waveform.path.ecg")
+                }
+                Divider()
+                Button {
+                    model.selectServer(AppModel.autoSelection)
+                } label: {
+                    Text((model.isAutoSelection ? "✓ " : "") + "Авто")
+                }
+                Divider()
+                ForEach(model.servers) { server in
+                    Button {
+                        model.selectServer(server.name)
+                    } label: {
+                        Text((model.serverSelection == server.name ? "✓ " : "") + "\(server.name) · \(model.pingText(for: server.name))")
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Text(model.currentServerLabel + "  \u{25BE}")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if model.pingingAll {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+        }
+    }
+
     private var statusColor: Color {
         switch model.status.state {
         case "connected": return .green
@@ -45,6 +101,10 @@ struct MenuBarView: View {
                 .toggleStyle(.switch)
                 .controlSize(.large)
                 .disabled(model.busy)
+            }
+
+            if !model.servers.isEmpty || model.hasKey {
+                serverPicker
             }
 
             if model.status.state == "connected" {

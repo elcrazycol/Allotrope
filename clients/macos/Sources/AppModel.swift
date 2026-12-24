@@ -3,11 +3,22 @@ import Combine
 import Foundation
 import SwiftUI
 
+struct PingEntry {
+    let rttMs: Double?
+    let error: String?
+}
+
 final class AppModel: ObservableObject {
+    static let autoSelection = "__auto__"
+
     @Published var status: HelperStatus = .disconnected
     @Published var profileName: String = ""
     @Published var key: String
     @Published var carrierChoice: String
+    @Published var serverSelection: String
+    @Published var servers: [HelperServer] = []
+    @Published var pings: [String: PingEntry] = [:]
+    @Published var pingingAll: Bool = false
     @Published var errorText: String?
     @Published var helperInstalled: Bool = false
     @Published var busy: Bool = false
@@ -17,15 +28,46 @@ final class AppModel: ObservableObject {
 
     private var timer: Timer?
     private var installing = false
+    private var catalogLoading = false
+    private var lastCatalogAttempt = Date.distantPast
 
     init() {
         key = UserDefaults.standard.string(forKey: "subscriptionKey") ?? ""
         carrierChoice = UserDefaults.standard.string(forKey: "carrierChoice") ?? ""
+        serverSelection = UserDefaults.standard.string(forKey: "serverSelection") ?? AppModel.autoSelection
         startPolling()
+        if !key.isEmpty {
+            refreshCatalog()
+        }
     }
 
     var isOn: Bool { status.isOn }
     var hasKey: Bool { !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var isAutoSelection: Bool {
+        serverSelection.isEmpty || serverSelection == AppModel.autoSelection || serverSelection.lowercased() == "auto"
+    }
+
+    var currentServerLabel: String {
+        if servers.count == 1 {
+            return servers[0].name
+        }
+        if !isAutoSelection {
+            return serverSelection
+        }
+        if let current = status.server, !current.isEmpty {
+            return "Авто · \(current)"
+        }
+        return "Авто"
+    }
+
+    func pingText(for name: String) -> String {
+        guard let entry = pings[name] else { return "—" }
+        if let rtt = entry.rttMs {
+            return "\(Int(rtt.rounded())) мс"
+        }
+        return "—"
+    }
 
     var statusTitle: String {
         switch status.state {
@@ -60,8 +102,93 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(trimmed, forKey: "subscriptionKey")
         UserDefaults.standard.set(carrier, forKey: "carrierChoice")
         errorText = nil
-        if changed && status.isOn {
+        if changed {
+            servers = []
+            pings = [:]
+            refreshCatalog()
+            if status.isOn { disconnect() }
+        } else if carrier != carrierChoice && status.isOn {
             disconnect()
+        }
+    }
+
+    func refreshCatalog() {
+        guard hasKey, !catalogLoading else { return }
+        catalogLoading = true
+        lastCatalogAttempt = Date()
+        let key = self.key
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var response: HelperResponse?
+            do {
+                response = try HelperClient.describe(key: key)
+            } catch {
+                response = nil
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.catalogLoading = false
+                guard key == self.key, let response, response.ok else { return }
+                if let name = response.name, !name.isEmpty {
+                    self.profileName = name
+                }
+                if let servers = response.servers {
+                    self.servers = servers
+                    let names = Set(servers.map(\.name))
+                    if !self.isAutoSelection && !names.contains(self.serverSelection) {
+                        self.serverSelection = AppModel.autoSelection
+                        UserDefaults.standard.set(self.serverSelection, forKey: "serverSelection")
+                    }
+                }
+            }
+        }
+    }
+
+    func pingAll() {
+        guard hasKey, !pingingAll else { return }
+        pingingAll = true
+        let key = self.key
+        let carrier = carrierChoice.isEmpty ? nil : carrierChoice
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var response: HelperResponse?
+            do {
+                response = try HelperClient.pingServers(key: key, carrier: carrier)
+            } catch {
+                response = nil
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pingingAll = false
+                guard key == self.key, let response, response.ok else { return }
+                if let servers = response.servers, !servers.isEmpty {
+                    self.servers = servers
+                }
+                var map: [String: PingEntry] = [:]
+                for item in response.pings ?? [] {
+                    map[item.name] = PingEntry(rttMs: item.rtt_ms, error: item.error)
+                }
+                self.pings = map
+            }
+        }
+    }
+
+    func selectServer(_ value: String) {
+        guard value != serverSelection else { return }
+        serverSelection = value
+        UserDefaults.standard.set(value, forKey: "serverSelection")
+        errorText = nil
+        if status.isOn {
+            busy = true
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = try? HelperClient.disconnect()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.busy = false
+                    let old = self.status.state
+                    self.status = .disconnected
+                    if old != "disconnected" { self.onStatusChanged?() }
+                    self.connect()
+                }
+            }
         }
     }
 
@@ -83,6 +210,10 @@ final class AppModel: ObservableObject {
                     guard let self else { return }
                     self.helperInstalled = true
                     self.apply(response)
+                    if self.servers.isEmpty && self.hasKey
+                        && Date().timeIntervalSince(self.lastCatalogAttempt) > 3 {
+                        self.refreshCatalog()
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -131,9 +262,10 @@ final class AppModel: ObservableObject {
         busy = true
         let key = self.key
         let carrier = carrierChoice.isEmpty ? nil : carrierChoice
+        let server = serverSelection
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let response = try HelperClient.connect(key: key, carrier: carrier)
+                let response = try HelperClient.connect(key: key, carrier: carrier, server: server)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.busy = false
@@ -251,6 +383,7 @@ final class AppModel: ObservableObject {
                     // Launchd needs a moment to create the socket.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                         self.helperInstalled = true
+                        self.refreshCatalog()
                         self.connect()
                     }
                 } else {

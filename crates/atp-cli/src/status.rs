@@ -34,6 +34,8 @@ pub struct StatusSnapshot {
     pub carrier: String,
     pub handshake_ms: Option<f64>,
     pub rtt_ms: Option<f64>,
+    /// Display name of the server currently used by the session.
+    pub server: String,
     /// True while a requested on-demand RTT measurement is in flight.
     pub ping_pending: bool,
     pub uptime_secs: u64,
@@ -45,6 +47,7 @@ struct Inner {
     carrier: String,
     handshake_ms: Option<f64>,
     rtt_ms: Option<f64>,
+    server: String,
     ping_pending: bool,
     connected_at: Option<Instant>,
     message: String,
@@ -69,6 +72,7 @@ impl ClientStatus {
                 carrier: String::new(),
                 handshake_ms: None,
                 rtt_ms: None,
+                server: String::new(),
                 ping_pending: false,
                 connected_at: None,
                 message: String::new(),
@@ -83,15 +87,30 @@ impl ClientStatus {
     }
 
     pub fn set_connecting(&self, carrier: &str) {
+        self.set_connecting_on(carrier, "");
+    }
+
+    /// Start connecting to a specific selected server.
+    pub fn set_connecting_on(&self, carrier: &str, server: &str) {
         self.with(|s| {
             s.state = State::Connecting;
             s.carrier = carrier.to_string();
+            s.server = server.to_string();
             s.handshake_ms = None;
             s.rtt_ms = None;
             s.ping_pending = false;
             s.connected_at = None;
             s.message.clear();
         });
+    }
+
+    /// Update the current server display name (e.g. after Auto selection).
+    pub fn set_server(&self, server: &str) {
+        self.with(|s| s.server = server.to_string());
+    }
+
+    pub fn set_message(&self, message: &str) {
+        self.with(|s| s.message = message.to_string());
     }
 
     pub fn set_connected(&self, carrier: &str, handshake_ms: f64) {
@@ -162,6 +181,7 @@ impl ClientStatus {
         self.with(|s| {
             s.state = State::Error;
             s.rtt_ms = None;
+            s.server.clear();
             s.ping_pending = false;
             s.connected_at = None;
             s.message = message.into();
@@ -172,6 +192,7 @@ impl ClientStatus {
         self.with(|s| {
             s.state = State::Disconnected;
             s.rtt_ms = None;
+            s.server.clear();
             s.ping_pending = false;
             s.connected_at = None;
             s.message.clear();
@@ -188,6 +209,7 @@ impl ClientStatus {
             carrier: s.carrier.clone(),
             handshake_ms: s.handshake_ms,
             rtt_ms: s.rtt_ms,
+            server: s.server.clone(),
             ping_pending: s.ping_pending,
             uptime_secs: s.connected_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
             message: s.message.clone(),

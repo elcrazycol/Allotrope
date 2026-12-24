@@ -54,6 +54,8 @@ enum Command {
     Tun(TunArgs),
     /// Generate a compact subscription key (`ATP1-...`) for desktop/mobile clients.
     ProfileKey(ProfileKeyArgs),
+    /// Merge several `ATP1-...` keys (or files with keys) into one multi-server subscription.
+    ProfileMerge(ProfileMergeArgs),
     /// Run the privileged desktop helper daemon (macOS menu-bar app backend).
     Helper(HelperArgs),
 }
@@ -94,6 +96,19 @@ struct ProfileKeyArgs {
     mtu: u16,
     #[arg(long, default_value = "4+1")]
     fec: String,
+}
+
+#[derive(Args, Debug)]
+struct ProfileMergeArgs {
+    /// Subscription display name stored in the merged key.
+    #[arg(long, default_value = "Allotrope")]
+    name: String,
+    /// Also write the merged key to this file.
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Subscription keys (`ATP1-...`) or paths to files containing one or more keys.
+    #[arg(required = true, value_name = "KEY_OR_FILE")]
+    keys: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -443,20 +458,68 @@ async fn main() -> Result<()> {
         }
         Command::ProfileKey(args) => {
             let mut p = profile::default_profile(&args.host, &args.pubkey);
-            p.name = args.name;
-            p.port = args.port;
-            p.carrier = args.carrier;
-            p.tls.sni = args.sni.unwrap_or_else(|| args.host.clone());
-            p.tls.path = args.ws_path;
-            p.tls.address = args.tls_address;
-            p.tls.peer = args.tls_peer;
-            p.media.media_profile = args.media_profile;
-            p.media.address = args.media_address;
-            p.media.peer = args.media_peer;
-            p.netmask = args.netmask;
-            p.mtu = args.mtu;
-            p.fec = args.fec;
+            p.name = args.name.clone();
+            let srv = &mut p.servers[0];
+            srv.name = args.name;
+            srv.port = args.port;
+            srv.carrier = args.carrier;
+            srv.tls.sni = args.sni.unwrap_or_else(|| args.host.clone());
+            srv.tls.path = args.ws_path;
+            srv.tls.address = args.tls_address;
+            srv.tls.peer = args.tls_peer;
+            srv.media.media_profile = args.media_profile;
+            srv.media.address = args.media_address;
+            srv.media.peer = args.media_peer;
+            srv.netmask = args.netmask;
+            srv.mtu = args.mtu;
+            srv.fec = args.fec;
             let key = p.encode()?;
+            println!("{key}");
+            Ok(())
+        }
+        Command::ProfileMerge(args) => {
+            let mut profiles = Vec::new();
+            for item in &args.keys {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if item.starts_with(profile::KEY_PREFIX) {
+                    profiles.push(profile::Profile::decode(item)?);
+                } else {
+                    let content = std::fs::read_to_string(item)
+                        .with_context(|| format!("cannot read key file {item}"))?;
+                    let mut found = 0usize;
+                    for token in content.split_whitespace() {
+                        if token.starts_with(profile::KEY_PREFIX) {
+                            profiles.push(profile::Profile::decode(token)?);
+                            found += 1;
+                        }
+                    }
+                    if found == 0 {
+                        bail!(
+                            "no {prefix} key found in {item}",
+                            prefix = profile::KEY_PREFIX
+                        );
+                    }
+                }
+            }
+            let merged = profile::Profile::merge(profiles, Some(&args.name))?;
+            let key = merged.encode()?;
+            if let Some(path) = &args.output {
+                std::fs::write(path, format!("{key}\n"))
+                    .with_context(|| format!("cannot write {}", path.display()))?;
+            }
+            eprintln!(
+                "merged {} server(s): {}",
+                merged.servers.len(),
+                merged
+                    .servers
+                    .iter()
+                    .map(|s| format!("{} ({})", s.name, s.host))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             println!("{key}");
             Ok(())
         }

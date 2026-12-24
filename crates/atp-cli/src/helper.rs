@@ -6,6 +6,7 @@
 //! one JSON request per connection.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -14,8 +15,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex};
 
-use crate::client::{run_l3, L3Options};
-use crate::node::parse_l3_fec;
+use crate::client::{
+    l3_options_for_server, ping_all_servers, run_l3, select_server_for_connect, ServerPing,
+};
 use crate::profile::Profile;
 use crate::status::{ClientStatus, StatusSnapshot};
 
@@ -26,6 +28,15 @@ struct Request {
     key: Option<String>,
     #[serde(default)]
     carrier: Option<String>,
+    /// Server display name, or `auto` / empty to pick the lowest-ping server.
+    #[serde(default)]
+    server: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ServerInfo {
+    name: String,
+    host: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,6 +46,10 @@ struct Response {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    servers: Option<Vec<ServerInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pings: Option<Vec<ServerPing>>,
     status: StatusSnapshot,
 }
 
@@ -47,17 +62,41 @@ struct Shared {
     status: Arc<ClientStatus>,
     name: std::sync::Mutex<String>,
     session: Mutex<Option<SessionHandle>>,
+    session_gen: AtomicU64,
 }
 
 impl Shared {
     fn response(&self, ok: bool, error: Option<String>) -> Response {
+        self.response_full(ok, error, None, None)
+    }
+
+    fn response_full(
+        &self,
+        ok: bool,
+        error: Option<String>,
+        servers: Option<Vec<ServerInfo>>,
+        pings: Option<Vec<ServerPing>>,
+    ) -> Response {
         Response {
             ok,
             error,
             name: Some(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            servers,
+            pings,
             status: self.status.snapshot(),
         }
     }
+}
+
+fn server_infos(profile: &Profile) -> Vec<ServerInfo> {
+    profile
+        .servers
+        .iter()
+        .map(|s| ServerInfo {
+            name: s.name.clone(),
+            host: s.host.clone(),
+        })
+        .collect()
 }
 
 /// Run the privileged helper server on `socket_path`.
@@ -79,6 +118,7 @@ pub async fn run_helper(socket_path: &str) -> Result<()> {
         status: Arc::new(ClientStatus::new()),
         name: std::sync::Mutex::new(String::new()),
         session: Mutex::new(None),
+        session_gen: AtomicU64::new(0),
     });
     println!("allotrope helper listening on {socket_path}");
 
@@ -114,9 +154,10 @@ async fn handle_connection(stream: UnixStream, shared: Arc<Shared>) -> Result<()
 
     let resp = match req.cmd.as_str() {
         "status" => shared.response(true, None),
+        "describe" => handle_describe(&shared, &req),
         "connect" => handle_connect(&shared, req).await,
+        "ping_servers" => handle_ping_servers(&shared, req).await,
         "disconnect" => handle_disconnect(&shared).await,
-        "ping" => shared.response(true, None),
         other => shared.response(false, Some(format!("unknown command {other:?}"))),
     };
     write_half
@@ -124,6 +165,38 @@ async fn handle_connection(stream: UnixStream, shared: Arc<Shared>) -> Result<()
         .await?;
     write_half.shutdown().await.ok();
     Ok(())
+}
+
+fn handle_describe(shared: &Arc<Shared>, req: &Request) -> Response {
+    let Some(key) = req.key.as_deref() else {
+        return shared.response(false, Some("missing subscription key".to_string()));
+    };
+    let profile = match Profile::decode(key) {
+        Ok(p) => p,
+        Err(e) => return shared.response(false, Some(format!("{e:#}"))),
+    };
+    *shared.name.lock().unwrap_or_else(|e| e.into_inner()) = profile.name.clone();
+    let servers = server_infos(&profile);
+    shared.response_full(true, None, Some(servers), None)
+}
+
+async fn handle_ping_servers(shared: &Arc<Shared>, req: Request) -> Response {
+    let Some(key) = req.key.as_deref() else {
+        return shared.response(false, Some("missing subscription key".to_string()));
+    };
+    let profile = match Profile::decode(key) {
+        Ok(p) => p,
+        Err(e) => return shared.response(false, Some(format!("{e:#}"))),
+    };
+    *shared.name.lock().unwrap_or_else(|e| e.into_inner()) = profile.name.clone();
+    let carrier = req
+        .carrier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pings = ping_all_servers(&profile, carrier).await;
+    let servers = server_infos(&profile);
+    shared.response_full(true, None, Some(servers), Some(pings))
 }
 
 async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
@@ -134,40 +207,24 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
         Ok(p) => p,
         Err(e) => return shared.response(false, Some(format!("{e:#}"))),
     };
-    let carrier_override = req.carrier.as_deref();
-    let l3 = match profile.l3_profile(carrier_override) {
-        Ok(l3) => l3,
-        Err(e) => return shared.response(false, Some(format!("{e:#}"))),
-    };
-    let carrier_args = match profile.carrier_args(carrier_override) {
-        Ok(args) => args,
-        Err(e) => return shared.response(false, Some(format!("{e:#}"))),
-    };
-    let pubkey = match profile.pubkey_bytes() {
-        Ok(pk) => pk,
-        Err(e) => return shared.response(false, Some(format!("{e:#}"))),
-    };
-    let fec = match parse_l3_fec(&l3.fec) {
-        Ok(fec) => fec,
-        Err(e) => return shared.response(false, Some(format!("invalid FEC: {e}"))),
-    };
-    let server_addr = match tokio::net::lookup_host(&l3.server).await {
-        Ok(mut addrs) => match addrs.next() {
-            Some(addr) => addr,
-            None => return shared.response(false, Some(format!("cannot resolve {}", l3.server))),
-        },
-        Err(e) => {
-            return shared.response(false, Some(format!("cannot resolve {}: {e}", l3.server)));
+    let carrier_override = req
+        .carrier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let selection = req
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if let Some(sel) = &selection {
+        let auto = sel.eq_ignore_ascii_case("auto") || sel == "__auto__";
+        if !auto && profile.server(sel).is_none() {
+            return shared.response(false, Some(format!("unknown server {sel:?}")));
         }
-    };
-    let local_ip = match l3.address.parse() {
-        Ok(ip) => ip,
-        Err(_) => return shared.response(false, Some("invalid profile address".to_string())),
-    };
-    let peer_ip = match l3.peer.parse() {
-        Ok(ip) => ip,
-        Err(_) => return shared.response(false, Some("invalid profile peer".to_string())),
-    };
+    }
 
     let mut session = shared.session.lock().await;
     if let Some(existing) = session.as_ref() {
@@ -179,27 +236,68 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
     *session = None;
 
     *shared.name.lock().unwrap_or_else(|e| e.into_inner()) = profile.name.clone();
-    shared.status.set_connecting(&carrier_args.carrier);
+    let initial_carrier = profile
+        .first_server()
+        .and_then(|s| s.effective_carrier(carrier_override.as_deref()).ok())
+        .unwrap_or_else(|| "tls".to_string());
+    shared.status.set_connecting_on(&initial_carrier, "");
+    if selection.is_none()
+        || selection
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("auto") || s == "__auto__")
+    {
+        shared.status.set_message("Выбор сервера…");
+    }
 
-    let options = L3Options {
-        server_input: l3.server.clone(),
-        server_addr,
-        carrier: carrier_args,
-        server_pub: pubkey,
-        local_ip,
-        peer_ip,
-        netmask: l3.netmask.clone(),
-        mtu: l3.mtu,
-        routes: "0.0.0.0/1,128.0.0.0/1".to_string(),
-        configure: true,
-        auto_ping: true,
-        verbose: false,
-        l3_fec: fec,
-    };
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let status = shared.status.clone();
     let shared_weak = Arc::downgrade(shared);
+    let gen = shared.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let join = tokio::spawn(async move {
+        let chosen = match select_server_for_connect(
+            &profile,
+            carrier_override.as_deref(),
+            selection.as_deref(),
+        )
+        .await
+        {
+            Ok(server) => server,
+            Err(e) => {
+                status.set_error(format!("{e:#}"));
+                eprintln!("helper: server selection failed: {e:#}");
+                if let Some(shared) = shared_weak.upgrade() {
+                    if shared.session_gen.load(Ordering::SeqCst) == gen {
+                        let mut guard = shared.session.lock().await;
+                        *guard = None;
+                    }
+                }
+                return;
+            }
+        };
+        let options = match l3_options_for_server(
+            &chosen,
+            carrier_override.as_deref(),
+            true,
+            "0.0.0.0/1,128.0.0.0/1",
+            true,
+            false,
+        )
+        .await
+        {
+            Ok(options) => options,
+            Err(e) => {
+                status.set_error(format!("{e:#}"));
+                eprintln!("helper: cannot prepare tunnel: {e:#}");
+                if let Some(shared) = shared_weak.upgrade() {
+                    if shared.session_gen.load(Ordering::SeqCst) == gen {
+                        let mut guard = shared.session.lock().await;
+                        *guard = None;
+                    }
+                }
+                return;
+            }
+        };
+
         let backup = setup_network().await;
         let result = match crate::tun::open_tun() {
             Ok(dev) => run_l3(dev, &options, Some(cancel_rx), status.clone()).await,
@@ -217,9 +315,8 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
             eprintln!("helper: tunnel ended: {e:#}");
         }
         if let Some(shared) = shared_weak.upgrade() {
-            let mut guard = shared.session.lock().await;
-            // Only clear the slot if it still belongs to this finished task.
-            if guard.as_ref().is_some_and(|h| h.join.is_finished()) {
+            if shared.session_gen.load(Ordering::SeqCst) == gen {
+                let mut guard = shared.session.lock().await;
                 *guard = None;
             }
         }

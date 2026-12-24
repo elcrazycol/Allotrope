@@ -85,6 +85,7 @@ public class AtpVpnService extends VpnService {
         SharedPreferences prefs = getSharedPreferences("atp", MODE_PRIVATE);
         String key = prefs.getString("key", "");
         String carrier = prefs.getString("carrier", "");
+        String server = prefs.getString("server", "__auto__");
         if (key == null || key.trim().isEmpty()) {
             fail("Введите ключ подписки");
             return;
@@ -92,7 +93,7 @@ public class AtpVpnService extends VpnService {
 
         ParcelFileDescriptor pendingFd = null;
         try {
-            JSONObject desc = new JSONObject(AtpNative.describe(key, carrier));
+            JSONObject desc = new JSONObject(AtpNative.describe(key, carrier, server));
             if (!desc.optBoolean("ok", false)) {
                 fail(desc.optString("error", "Некорректный ключ подписки"));
                 return;
@@ -124,7 +125,7 @@ public class AtpVpnService extends VpnService {
                 fail("Система не разрешила VPN");
                 return;
             }
-            JSONObject result = new JSONObject(AtpNative.startSession(pendingFd.getFd(), key, carrier));
+            JSONObject result = new JSONObject(AtpNative.startSession(pendingFd.getFd(), key, carrier, server));
             if (!result.optBoolean("ok", false)) {
                 fail(result.optString("error", "Не удалось запустить туннель"));
                 return;
@@ -153,6 +154,7 @@ public class AtpVpnService extends VpnService {
         try {
             JSONObject o = new JSONObject(AtpNative.statusJson());
             String state = o.optString("state", "disconnected");
+            String serverName = o.optString("server", "");
             double rtt = o.isNull("rtt_ms") ? -1 : o.optDouble("rtt_ms", -1);
             double handshake = o.isNull("handshake_ms") ? -1 : o.optDouble("handshake_ms", -1);
             String message = o.optString("message", "");
@@ -174,6 +176,7 @@ public class AtpVpnService extends VpnService {
                 return;
             }
             VpnState.set(state, rtt, handshake, message);
+            VpnState.server = serverName;
             if ("connected".equals(state)) {
                 VpnState.pingPending = o.optBoolean("ping_pending", false);
                 updateNotification("Подключено");

@@ -11,5 +11,6 @@ crate-type = ["cdylib"]
 [dependencies]
 atp-cli = { path = "../atp-cli" }
 jni.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

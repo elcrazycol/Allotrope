@@ -8,17 +8,27 @@ final class AtpNative {
 
     private AtpNative() {}
 
-    /** Returns JSON: {ok, name, carrier, address, peer, mtu, fec, server} or {ok:false, error}. */
-    static native String describe(String key, String carrier);
+    /**
+     * Returns JSON: {ok, name, servers:[{name,host}], server, carrier, address,
+     * peer, mtu, fec, server_input} or {ok:false, error}.
+     * `server` is a server display name or "auto" / "".
+     */
+    static native String describe(String key, String carrier, String server);
 
     /** Starts an L3 session on the VpnService tun fd. Returns JSON {ok} or {ok:false, error}. */
-    static native String startSession(int fd, String key, String carrier);
+    static native String startSession(int fd, String key, String carrier, String server);
 
-    /** Returns JSON status: {state, carrier, handshake_ms, rtt_ms, ping_pending, uptime_secs, message}. */
+    /** Returns JSON status: {state, carrier, server, handshake_ms, rtt_ms, ping_pending, uptime_secs, message}. */
     static native String statusJson();
 
-    /** Requests one encrypted PING/PONG RTT measurement (on-demand, no background pinging). */
+    /** Requests one encrypted PING/PONG RTT measurement to the current server. */
     static native void requestPing();
+
+    /** Starts concurrent encrypted PING/PONG probes to every server in the subscription. */
+    static native String startPingAll(String key, String carrier);
+
+    /** Returns JSON {pending, results:[{name,host,done,rtt_ms,error}]}. */
+    static native String pingsJson();
 
     /** Cancels the active session (tun fd is closed by the service). */
     static native void stopSession();
