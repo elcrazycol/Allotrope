@@ -15,7 +15,7 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:scaleType="fitXY"
-            android:src="@drawable/widget_bg_off"
+            android:src="@drawable/widget_bg"
             android:importantForAccessibility="no" />
 
         <ImageView
@@ -24,16 +24,7 @@
             android:layout_height="match_parent"
             android:padding="5dp"
             android:scaleType="fitCenter"
-            android:src="@drawable/widget_logo"
-            android:importantForAccessibility="no" />
-
-        <ImageView
-            android:id="@+id/widget_badge"
-            android:layout_width="11dp"
-            android:layout_height="11dp"
-            android:layout_gravity="bottom|end"
-            android:layout_margin="3dp"
-            android:src="@drawable/widget_badge_off"
+            android:src="@drawable/widget_logo_off"
             android:importantForAccessibility="no" />
     </FrameLayout>
 </FrameLayout>

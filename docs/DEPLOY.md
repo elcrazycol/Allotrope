@@ -127,10 +127,15 @@ sysctl -p /etc/sysctl.d/99-atp.conf
 /opt/allotrope/target/release/atp server \
   --carrier media --bind 0.0.0.0:443 --seed "$SEED" \
   --tun-address 10.7.0.1 --tun-peer 10.7.0.2 --tun-mtu 1280 \
-  --l3-fec 4+1 --media-profile voice --verbose
+  --l3-fec 4+1 --media-profile voice
 ```
 
 На проводе: DTLS 1.2 + SRTP, STUN-ответы на probe. Нет домена/сертификата — нормально для media.
+
+> **Важно:** не запускай боевые `atp-tls`/`atp-media` с `--verbose` постоянно.
+> На 1 vCPU per-packet логи (`SendIp`/`l3 rx` на каждый пакет) пишутся в journald
+> и под нагрузкой браузера/видео вызывают фризы на несколько секунд. Включай
+> `--verbose` только коротко для отладки и потом перезапускай без него.
 
 ### Вариант 2: TLS/WS (TCP/443 + decoy-сайт)
 
@@ -139,7 +144,7 @@ sysctl -p /etc/sysctl.d/99-atp.conf
   --carrier tls --bind 0.0.0.0:443 --seed "$SEED" \
   --cert /etc/letsencrypt/live/status.example.com/fullchain.pem \
   --key  /etc/letsencrypt/live/status.example.com/privkey.pem \
-  --ws-path /api/events --verbose
+  --ws-path /api/events
 ```
 
 Проверка с Mac или сервера:

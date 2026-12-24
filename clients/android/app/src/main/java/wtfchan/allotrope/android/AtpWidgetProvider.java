@@ -6,9 +6,11 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.VpnService;
 import android.widget.RemoteViews;
 
-/** 1x1 home-screen widget: shows tunnel state and toggles it on tap. */
+/** 1x1 home-screen widget: gray logo when off, colored when connected. */
 public class AtpWidgetProvider extends AppWidgetProvider {
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
@@ -39,40 +41,46 @@ public class AtpWidgetProvider extends AppWidgetProvider {
 
     private static void updateWidget(Context context, AppWidgetManager manager, int widgetId) {
         String state = VpnState.state;
-        int background;
-        int badge;
+        boolean connected = "connected".equals(state);
         String description;
-        if ("connected".equals(state)) {
-            background = R.drawable.widget_bg_connected;
-            badge = R.drawable.widget_badge_connected;
+        if (connected) {
             description = "Allotrope: подключено";
         } else if ("connecting".equals(state)) {
-            background = R.drawable.widget_bg_connecting;
-            badge = R.drawable.widget_badge_connecting;
             description = "Allotrope: подключение";
         } else if ("error".equals(state)) {
-            background = R.drawable.widget_bg_error;
-            badge = R.drawable.widget_badge_error;
             description = "Allotrope: ошибка";
         } else {
-            background = R.drawable.widget_bg_off;
-            badge = R.drawable.widget_badge_off;
             description = "Allotrope: отключено";
         }
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_atp);
-        views.setImageViewResource(R.id.widget_bg, background);
-        views.setImageViewResource(R.id.widget_badge, badge);
+        views.setImageViewResource(R.id.widget_bg, R.drawable.widget_bg);
+        views.setImageViewResource(
+                R.id.widget_logo,
+                connected ? R.drawable.widget_logo : R.drawable.widget_logo_off);
         views.setContentDescription(R.id.widget_root, description);
-
-        Intent toggle = new Intent(context, WidgetToggleActivity.class);
-        toggle.setAction(WidgetToggleActivity.ACTION_WIDGET_TOGGLE);
-        PendingIntent pending = PendingIntent.getActivity(
-                context,
-                0,
-                toggle,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        views.setOnClickPendingIntent(R.id.widget_root, pending);
+        views.setOnClickPendingIntent(R.id.widget_root, buildToggleIntent(context));
         manager.updateAppWidget(widgetId, views);
+    }
+
+    private static PendingIntent buildToggleIntent(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences("atp", Context.MODE_PRIVATE);
+        String key = prefs.getString("key", "");
+        boolean hasKey = key != null && !key.trim().isEmpty();
+        boolean active = VpnState.isActive();
+        // Once a key is saved and VPN consent is granted, the tap goes straight
+        // to the service (PendingIntent.getForegroundService): no Activity is
+        // opened, no task/splash/launcher animation. MainActivity is only the
+        // first-run fallback (no key or system VPN consent not granted yet).
+        boolean ready = active || (hasKey && VpnService.prepare(context) == null);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        if (ready) {
+            Intent toggle = new Intent(context, AtpVpnService.class);
+            toggle.setAction(AtpVpnService.ACTION_TOGGLE);
+            return PendingIntent.getForegroundService(context, 0, toggle, flags);
+        }
+        Intent open = new Intent(context, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return PendingIntent.getActivity(context, 0, open, flags);
     }
 }

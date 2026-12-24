@@ -26,13 +26,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".WidgetToggleActivity"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:noHistory="true"
-            android:theme="@style/WidgetTrampolineTheme" />
-
         <receiver
             android:name=".AtpWidgetProvider"
             android:exported="true"

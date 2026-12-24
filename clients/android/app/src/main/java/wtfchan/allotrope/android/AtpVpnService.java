@@ -21,6 +21,7 @@ import org.json.JSONObject;
 public class AtpVpnService extends VpnService {
     public static final String ACTION_START = "wtfchan.allotrope.action.START";
     public static final String ACTION_STOP = "wtfchan.allotrope.action.STOP";
+    public static final String ACTION_TOGGLE = "wtfchan.allotrope.action.TOGGLE";
 
     private static final String TAG = "AtpVpnService";
     private static final String CHANNEL_ID = "allotrope";
@@ -59,6 +60,14 @@ public class AtpVpnService extends VpnService {
             startVpn();
             return START_NOT_STICKY;
         }
+        if (ACTION_TOGGLE.equals(action)) {
+            if (running || VpnState.isActive()) {
+                stopVpnInternal(true);
+            } else {
+                startVpn();
+            }
+            return START_NOT_STICKY;
+        }
         if (!running) {
             stopSelf();
         }
@@ -69,6 +78,10 @@ public class AtpVpnService extends VpnService {
         if (running) {
             return;
         }
+        // Enter foreground immediately: the service may have been started via
+        // PendingIntent.getForegroundService() from the home-screen widget.
+        ensureChannel();
+        showForeground("Подключение…");
         SharedPreferences prefs = getSharedPreferences("atp", MODE_PRIVATE);
         String key = prefs.getString("key", "");
         String carrier = prefs.getString("carrier", "");
@@ -76,8 +89,6 @@ public class AtpVpnService extends VpnService {
             fail("Введите ключ подписки");
             return;
         }
-        ensureChannel();
-        showForeground("Подключение…");
 
         ParcelFileDescriptor pendingFd = null;
         try {
