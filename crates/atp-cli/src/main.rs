@@ -240,6 +240,18 @@ struct ServerArgs {
     /// File where the panel admin token is stored/read (chmod 600).
     #[arg(long, default_value = "/etc/allotrope/panel.token")]
     panel_token_file: PathBuf,
+    /// Enable central multi-server panel backed by this SQLite database.
+    #[arg(long)]
+    central_db: Option<PathBuf>,
+    /// Bind the remote agent API here (e.g. 0.0.0.0:8443) for a central panel.
+    #[arg(long)]
+    agent_bind: Option<String>,
+    /// Agent bearer token (overrides --agent-token-file).
+    #[arg(long)]
+    agent_token: Option<String>,
+    /// File where the agent token is stored/read (chmod 600).
+    #[arg(long, default_value = "/etc/allotrope/agent.token")]
+    agent_token_file: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -442,7 +454,10 @@ async fn main() -> Result<()> {
                     let auth = Arc::new(atp_server::users::AuthService::new(
                         db_path, seed_bytes, &carrier, local,
                     )?);
-                    if let Some(bind) = args.panel_bind.as_deref() {
+                    let needs_template = args.panel_bind.is_some()
+                        || args.agent_bind.is_some()
+                        || args.central_db.is_some();
+                    let template = if needs_template {
                         let content = std::fs::read_to_string(&args.profile_key_file)
                             .with_context(|| {
                                 format!(
@@ -450,20 +465,59 @@ async fn main() -> Result<()> {
                                     args.profile_key_file.display()
                                 )
                             })?;
-                        let template = profile::Profile::decode(&content)
-                            .context("invalid --profile-key-file (expected ATP1-... key)")?;
+                        Some(
+                            profile::Profile::decode(&content)
+                                .context("invalid --profile-key-file (expected ATP1-... key)")?,
+                        )
+                    } else {
+                        None
+                    };
+                    if args.central_db.is_some() && args.panel_bind.is_none() {
+                        bail!("--central-db requires --panel-bind");
+                    }
+                    if let Some(bind) = args.panel_bind.as_deref() {
+                        let template = template.clone().ok_or_else(|| anyhow!("no template"))?;
+                        let central = if let Some(central_db) = args.central_db.as_deref() {
+                            let store = atp_server::central::CentralStore::new(
+                                central_db,
+                                auth.clone(),
+                                template.clone(),
+                            )?;
+                            store.spawn_sync_loop();
+                            Some(store)
+                        } else {
+                            None
+                        };
                         atp_server::panel::spawn_panel(
                             bind,
                             args.panel_token.clone(),
                             &args.panel_token_file,
                             auth.clone(),
                             template,
+                            central,
+                        )?;
+                    }
+                    if let Some(bind) = args.agent_bind.as_deref() {
+                        let template = template.ok_or_else(|| anyhow!("no template"))?;
+                        let agent_cert = args.cert.clone();
+                        let agent_key = args.key.clone();
+                        atp_server::panel::spawn_agent(
+                            bind,
+                            args.agent_token.clone(),
+                            &args.agent_token_file,
+                            auth.clone(),
+                            template,
+                            agent_cert,
+                            agent_key,
                         )?;
                     }
                     Some(auth)
                 } else {
-                    if args.panel_bind.is_some() {
-                        bail!("--panel-bind requires --users-db");
+                    if args.panel_bind.is_some()
+                        || args.agent_bind.is_some()
+                        || args.central_db.is_some()
+                    {
+                        bail!("--panel-bind/--agent-bind/--central-db require --users-db");
                     }
                     None
                 };

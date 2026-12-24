@@ -124,7 +124,8 @@ impl AuthService {
                used_bytes INTEGER NOT NULL DEFAULT 0,
                expires_at INTEGER,
                max_devices INTEGER NOT NULL DEFAULT 3,
-               created_at INTEGER NOT NULL
+               created_at INTEGER NOT NULL,
+               external_id TEXT
              );
              CREATE TABLE IF NOT EXISTS user_keys (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,6 +146,25 @@ impl AuthService {
                updated_at INTEGER NOT NULL,
                UNIQUE(carrier, ip)
              );",
+        )?;
+        // Migration for databases created before central-agent support.
+        let has_external_id = {
+            let mut stmt = conn.prepare("PRAGMA table_info(users)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for c in cols {
+                if c? == "external_id" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_external_id {
+            conn.execute("ALTER TABLE users ADD COLUMN external_id TEXT", [])?;
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_external_id ON users(external_id) WHERE external_id IS NOT NULL",
+            [],
         )?;
         // A restarted carrier process cannot have live sessions: clear its
         // stale leases immediately so reconnecting devices can reclaim IPs.
@@ -451,6 +471,154 @@ impl AuthService {
         tx.execute("DELETE FROM leases WHERE user_id = ?1", params![user_id])?;
         tx.execute("DELETE FROM user_keys WHERE user_id = ?1", params![user_id])?;
         tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert a user synchronized from the central panel. Returns
+    /// `(key_id, token)` for embedding into the central multi-server key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_external_user(
+        &self,
+        external_id: &str,
+        name: &str,
+        enabled: bool,
+        quota_bytes: Option<i64>,
+        expires_at: Option<i64>,
+        max_devices: i64,
+        rekey: bool,
+    ) -> Result<(String, String)> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("user name is empty");
+        }
+        let max_devices = max_devices.max(1);
+        let mut conn = self.lock_db();
+        let tx = conn.transaction()?;
+        let now = now_unix();
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM users WHERE external_id = ?1",
+                params![external_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let user_id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE users SET name = ?1, enabled = ?2, quota_bytes = ?3, expires_at = ?4, max_devices = ?5 WHERE id = ?6",
+                params![
+                    name,
+                    if enabled { 1 } else { 0 },
+                    quota_bytes,
+                    expires_at,
+                    max_devices,
+                    id
+                ],
+            )?;
+            if !enabled || rekey {
+                tx.execute("DELETE FROM leases WHERE user_id = ?1", params![id])?;
+            }
+            if rekey {
+                tx.execute(
+                    "UPDATE user_keys SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                    params![now, id],
+                )?;
+            }
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO users(name, enabled, quota_bytes, used_bytes, expires_at, max_devices, created_at, external_id) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
+                params![
+                    name,
+                    if enabled { 1 } else { 0 },
+                    quota_bytes,
+                    expires_at,
+                    max_devices,
+                    now,
+                    external_id
+                ],
+            )?;
+            tx.last_insert_rowid()
+        };
+        let active_key: Option<String> = tx
+            .query_row(
+                "SELECT key_id FROM user_keys WHERE user_id = ?1 AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let key_id = match (rekey, active_key) {
+            (false, Some(key_id)) => key_id,
+            _ => {
+                let key_id = random_hex(8);
+                tx.execute(
+                    "INSERT INTO user_keys(user_id, key_id, name, created_at) VALUES (?1, ?2, 'central', ?3)",
+                    params![user_id, key_id, now],
+                )?;
+                key_id
+            }
+        };
+        tx.commit()?;
+        let token = self.make_token(&key_id, user_id);
+        Ok((key_id, token))
+    }
+
+    /// Usage snapshots for all central-managed (external) users.
+    pub fn external_usage(&self) -> Result<Vec<(String, i64, i64)>> {
+        let conn = self.lock_db();
+        let now = now_unix();
+        let mut stmt = conn.prepare(
+            "SELECT u.external_id, u.used_bytes,
+                    (SELECT COUNT(*) FROM leases l WHERE l.user_id = u.id AND l.updated_at >= ?1)
+             FROM users u WHERE u.external_id IS NOT NULL ORDER BY u.id",
+        )?;
+        let rows = stmt.query_map(params![now - LEASE_STALE_SECS], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn kick_external(&self, external_id: &str) -> Result<()> {
+        let conn = self.lock_db();
+        conn.execute(
+            "DELETE FROM leases WHERE user_id IN (SELECT id FROM users WHERE external_id = ?1)",
+            params![external_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_usage_external(&self, external_id: &str) -> Result<()> {
+        let conn = self.lock_db();
+        conn.execute(
+            "UPDATE users SET used_bytes = 0 WHERE external_id = ?1",
+            params![external_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_external(&self, external_id: &str) -> Result<()> {
+        let mut conn = self.lock_db();
+        let tx = conn.transaction()?;
+        let id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM users WHERE external_id = ?1",
+                params![external_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            tx.execute("DELETE FROM leases WHERE user_id = ?1", params![id])?;
+            tx.execute("DELETE FROM user_keys WHERE user_id = ?1", params![id])?;
+            tx.execute("DELETE FROM users WHERE id = ?1", params![id])?;
+        }
         tx.commit()?;
         Ok(())
     }

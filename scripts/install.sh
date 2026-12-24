@@ -284,6 +284,7 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
   ufw allow 443/tcp >/dev/null 2>&1 || true
   ufw allow 443/udp >/dev/null 2>&1 || true
   [ -z "$DOMAIN" ] || ufw allow 80/tcp >/dev/null 2>&1 || true
+  ufw allow 8443/tcp >/dev/null 2>&1 || true
   ok "Opened 443/tcp, 443/udp (and 80/tcp) in ufw"
 fi
 
@@ -340,13 +341,14 @@ fi
 # ---------------------------------------------------------------------------
 info "Writing NAT script and systemd units..."
 PANEL_AUTH="--users-db /etc/allotrope/users.db"
-PANEL_UI="--profile-key-file /etc/allotrope/subscription.txt --panel-bind 127.0.0.1:8088 --panel-token-file /etc/allotrope/panel.token"
+PANEL_UI="--profile-key-file /etc/allotrope/subscription.txt --panel-bind 127.0.0.1:8088 --panel-token-file /etc/allotrope/panel.token --central-db /etc/allotrope/central.db"
+AGENT_UI="--agent-bind 0.0.0.0:8443 --agent-token-file /etc/allotrope/agent.token"
 if [ -z "$DOMAIN" ]; then
   MEDIA_UI="$PANEL_UI"
   TLS_UI=""
 else
   MEDIA_UI=""
-  TLS_UI="$PANEL_UI"
+  TLS_UI="$PANEL_UI $AGENT_UI"
 fi
 cat > /usr/local/sbin/atp-nat.sh <<'NAT'
 #!/bin/sh
@@ -453,6 +455,11 @@ if [ ! -s "$PANEL_TOKEN_FILE" ]; then
   (umask 077; openssl rand -hex 24 > "$PANEL_TOKEN_FILE")
   chmod 600 "$PANEL_TOKEN_FILE"
 fi
+AGENT_TOKEN_FILE="$ETC/agent.token"
+if [ ! -s "$AGENT_TOKEN_FILE" ]; then
+  (umask 077; openssl rand -hex 24 > "$AGENT_TOKEN_FILE")
+  chmod 600 "$AGENT_TOKEN_FILE"
+fi
 if [ -z "$TLS_DOMAIN" ]; then
   INIT_CARRIER="media"; INIT_TUN="10.8.0.1"
 else
@@ -518,7 +525,8 @@ printf '\n%s\n\n' "$SUBSCRIPTION"
 printf '  Saved to: %s\n' "$ETC/subscription.txt"
 printf '  Show again:  sudo cat %s\n' "$ETC/subscription.txt"
 printf '  Panel:       http://127.0.0.1:8088 (SSH tunnel: ssh -L 8088:127.0.0.1:8088 root@<server>)\n'
-printf '  Panel token: sudo cat %s\n\n' "$PANEL_TOKEN_FILE"
+printf '  Panel token: sudo cat %s\n' "$PANEL_TOKEN_FILE"
+printf '  Agent token: sudo cat %s (agent on https://<domain>:8443 for central panel)\n\n' "$AGENT_TOKEN_FILE"
 printf '  Clients & guide: %s\n' "$WIKI_URL"
 printf '  Releases:        %s\n' "$RELEASES_URL"
 printf '  Logs:            journalctl -u atp-tls -u atp-media -f  (do not run services with --verbose)\n'

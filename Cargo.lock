@@ -306,10 +306,14 @@ dependencies = [
  "qrcode",
  "rand 0.8.8",
  "rusqlite",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

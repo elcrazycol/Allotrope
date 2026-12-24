@@ -9,9 +9,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use atp_profile::Profile;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
+use crate::central::CentralStore;
 use crate::users::{AuthService, PanelUser};
 
 const PANEL_HTML: &str = include_str!("panel.html");
@@ -20,6 +21,7 @@ struct PanelState {
     token: String,
     auth: Arc<AuthService>,
     template: Profile,
+    central: Option<Arc<CentralStore>>,
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -67,6 +69,7 @@ pub fn spawn_panel(
     token_file: &Path,
     auth: Arc<AuthService>,
     template: Profile,
+    central: Option<Arc<CentralStore>>,
 ) -> Result<()> {
     let token = resolve_token(token, token_file)?;
     let listen = listen.to_string();
@@ -74,6 +77,7 @@ pub fn spawn_panel(
         token,
         auth,
         template,
+        central,
     });
     tokio::spawn(async move {
         if let Err(e) = serve(&listen, state).await {
@@ -109,7 +113,7 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<HttpRequest>> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -171,8 +175,8 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
     }))
 }
 
-async fn write_response(
-    stream: &mut TcpStream,
+async fn write_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -198,12 +202,16 @@ async fn write_response(
     Ok(())
 }
 
-async fn write_json(stream: &mut TcpStream, status: u16, value: Value) -> Result<()> {
+async fn write_json<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    value: Value,
+) -> Result<()> {
     let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
     write_response(stream, status, "application/json; charset=utf-8", &body).await
 }
 
-fn authorized(req: &HttpRequest, state: &PanelState) -> bool {
+fn authorized_token(req: &HttpRequest, expected: &str) -> bool {
     let Some(header) = req.headers.get("authorization") else {
         return false;
     };
@@ -213,12 +221,16 @@ fn authorized(req: &HttpRequest, state: &PanelState) -> bool {
     else {
         return false;
     };
-    token.len() == state.token.len()
+    token.len() == expected.len()
         && token
             .bytes()
-            .zip(state.token.bytes())
+            .zip(expected.bytes())
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
+}
+
+fn authorized(req: &HttpRequest, state: &PanelState) -> bool {
+    authorized_token(req, &state.token)
 }
 
 fn parse_body(body: &[u8]) -> Result<Map<String, Value>> {
@@ -253,7 +265,10 @@ fn user_json(state: &PanelState, mut user: PanelUser) -> Value {
     serde_json::to_value(&user).unwrap_or(Value::Null)
 }
 
-async fn handle_conn(mut stream: TcpStream, state: Arc<PanelState>) -> Result<()> {
+async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    state: Arc<PanelState>,
+) -> Result<()> {
     let Some(req) = read_request(&mut stream).await? else {
         return Ok(());
     };
@@ -278,6 +293,44 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<PanelState>) -> Result<()
         .await;
     }
     let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    if let Some(central) = &state.central {
+        let result = match (req.method.as_str(), segments.as_slice()) {
+            ("GET", ["api", "state"]) => central.state().map(|v| (200, v)),
+            ("POST", ["api", "users"]) => api_central_create_user(central, &req.body).await,
+            ("POST", ["api", "users", id, "update"]) => {
+                api_central_update_user(central, parse_id(id)?, &req.body).await
+            }
+            ("POST", ["api", "users", id, "kick"]) => {
+                api_central_simple(central.kick_user(parse_id(id)?).await)
+            }
+            ("POST", ["api", "users", id, "reset-usage"]) => {
+                api_central_simple(central.reset_usage(parse_id(id)?).await)
+            }
+            ("POST", ["api", "users", id, "rekey"]) => {
+                api_central_simple(central.rekey_user(parse_id(id)?).await)
+            }
+            ("DELETE", ["api", "users", id]) => {
+                api_central_simple(central.delete_user(parse_id(id)?).await)
+            }
+            ("POST", ["api", "servers"]) => api_central_add_server(central, &req.body).await,
+            ("DELETE", ["api", "servers", id]) => {
+                api_central_simple_sync(central.remove_server(parse_id(id)?))
+            }
+            ("POST", ["api", "qr"]) => api_qr(&req.body).await,
+            _ => Ok((404, json!({"ok": false, "error": "not found"}))),
+        };
+        return match result {
+            Ok((status, value)) => write_json(&mut stream, status, value).await,
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    json!({"ok": false, "error": format!("{e:#}")}),
+                )
+                .await
+            }
+        };
+    }
     // segments[0] == "api"
     let result = match (req.method.as_str(), segments.as_slice()) {
         ("GET", ["api", "state"]) => api_state(&state).await,
@@ -305,6 +358,65 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<PanelState>) -> Result<()
             .await
         }
     }
+}
+
+fn api_central_simple(result: Result<Value>) -> Result<(u16, Value)> {
+    result.map(|v| (200, v))
+}
+
+fn api_central_simple_sync(result: Result<Value>) -> Result<(u16, Value)> {
+    result.map(|v| (200, v))
+}
+
+async fn api_central_create_user(central: &CentralStore, body: &[u8]) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("name is required"))?;
+    let quota_bytes = optional_i64(&map, "quota_bytes").unwrap_or(None);
+    let expires_at = optional_i64(&map, "expires_at").unwrap_or(None);
+    let max_devices = map.get("max_devices").and_then(Value::as_i64).unwrap_or(3);
+    let (value, errors) = central
+        .create_user(name, quota_bytes, expires_at, max_devices)
+        .await?;
+    let mut value = value;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("errors".to_string(), json!(errors));
+    }
+    Ok((201, value))
+}
+
+async fn api_central_update_user(
+    central: &CentralStore,
+    user_id: i64,
+    body: &[u8],
+) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let name = map.get("name").and_then(Value::as_str);
+    let enabled = map.get("enabled").and_then(Value::as_bool);
+    let quota_bytes = optional_i64(&map, "quota_bytes");
+    let expires_at = optional_i64(&map, "expires_at");
+    let max_devices = map.get("max_devices").and_then(Value::as_i64);
+    let value = central
+        .update_user(user_id, name, enabled, quota_bytes, expires_at, max_devices)
+        .await?;
+    Ok((200, value))
+}
+
+async fn api_central_add_server(central: &CentralStore, body: &[u8]) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let base_url = map
+        .get("base_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("base_url is required"))?;
+    let agent_token = map
+        .get("agent_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("agent_token is required"))?;
+    let name = map.get("name").and_then(Value::as_str);
+    let value = central.add_server(base_url, agent_token, name).await?;
+    Ok((200, value))
 }
 
 async fn api_state(state: &PanelState) -> Result<(u16, Value)> {
@@ -407,4 +519,204 @@ async fn api_qr(body: &[u8]) -> Result<(u16, Value)> {
         .light_color(qrcode::render::svg::Color("#f2f5f9"))
         .build();
     Ok((200, json!({"ok": true, "svg": svg})))
+}
+
+// ---------------------------------------------------------------------------
+// Agent server (remote servers controlled by the central panel)
+// ---------------------------------------------------------------------------
+
+struct AgentState {
+    token: String,
+    auth: Arc<AuthService>,
+    template: Profile,
+}
+
+pub fn spawn_agent(
+    listen: &str,
+    token: Option<String>,
+    token_file: &Path,
+    auth: Arc<AuthService>,
+    template: Profile,
+    cert: Option<std::path::PathBuf>,
+    key: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let token = resolve_token(token, token_file)?;
+    let template = crate::central::sanitize_template_profile(&template);
+    let listen = listen.to_string();
+    let state = Arc::new(AgentState {
+        token,
+        auth,
+        template,
+    });
+    let tls = match (cert, key) {
+        (Some(cert), Some(key)) => Some(load_tls_acceptor(&cert, &key)?),
+        _ => None,
+    };
+    tokio::spawn(async move {
+        if let Err(e) = serve_agent(&listen, state, tls).await {
+            eprintln!("agent: server stopped: {e:#}");
+        }
+    });
+    Ok(())
+}
+
+#[allow(deprecated)]
+fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<tokio_rustls::TlsAcceptor> {
+    let mut cert_reader = std::io::BufReader::new(
+        std::fs::File::open(cert_path)
+            .with_context(|| format!("cannot open cert {}", cert_path.display()))?,
+    );
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("invalid cert PEM")?;
+    let mut key_reader = std::io::BufReader::new(
+        std::fs::File::open(key_path)
+            .with_context(|| format!("cannot open key {}", key_path.display()))?,
+    );
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .context("invalid key PEM")?
+        .ok_or_else(|| anyhow!("no private key found"))?;
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("cannot build agent TLS config")?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+async fn serve_agent(
+    listen: &str,
+    state: Arc<AgentState>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Result<()> {
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("agent: cannot bind {listen}"))?;
+    eprintln!(
+        "agent: listening on {} (TLS: {})",
+        listener.local_addr()?,
+        tls.is_some()
+    );
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let state = state.clone();
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            if let Some(acceptor) = tls {
+                if let Ok(tls_stream) = acceptor.accept(stream).await {
+                    let _ = handle_agent_conn(tls_stream, state).await;
+                }
+            } else {
+                let _ = handle_agent_conn(stream, state).await;
+            }
+        });
+    }
+}
+
+async fn handle_agent_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    state: Arc<AgentState>,
+) -> Result<()> {
+    let Some(req) = read_request(&mut stream).await? else {
+        return Ok(());
+    };
+    if !req.path.starts_with("/agent/") {
+        return write_json(&mut stream, 404, json!({"ok": false, "error": "not found"})).await;
+    }
+    if !authorized_token(&req, &state.token) {
+        return write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "unauthorized"}),
+        )
+        .await;
+    }
+    let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    let result: Result<(u16, Value)> = match (req.method.as_str(), segments.as_slice()) {
+        ("GET", ["agent", "info"]) => Ok((
+            200,
+            json!({
+                "ok": true,
+                "server": state.template.servers.first().cloned(),
+                "carrier": state.auth.carrier(),
+            }),
+        )),
+        ("POST", ["agent", "users", "upsert"]) => agent_upsert(&state, &req.body),
+        ("POST", ["agent", "users", "kick"]) => {
+            let map = parse_body(&req.body)?;
+            let cid = map
+                .get("central_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("central_id is required"))?;
+            state.auth.kick_external(cid)?;
+            Ok((200, json!({"ok": true})))
+        }
+        ("POST", ["agent", "users", "reset-usage"]) => {
+            let map = parse_body(&req.body)?;
+            let cid = map
+                .get("central_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("central_id is required"))?;
+            state.auth.reset_usage_external(cid)?;
+            Ok((200, json!({"ok": true})))
+        }
+        ("POST", ["agent", "users", "delete"]) => {
+            let map = parse_body(&req.body)?;
+            let cid = map
+                .get("central_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("central_id is required"))?;
+            state.auth.delete_external(cid)?;
+            Ok((200, json!({"ok": true})))
+        }
+        ("GET", ["agent", "usage"]) => {
+            let rows = state.auth.external_usage()?;
+            let users: Vec<Value> = rows
+                .into_iter()
+                .map(|(cid, used, leases)| {
+                    json!({"central_id": cid, "used_bytes": used, "active_leases": leases})
+                })
+                .collect();
+            Ok((200, json!({"ok": true, "users": users})))
+        }
+        _ => Ok((404, json!({"ok": false, "error": "not found"}))),
+    };
+    match result {
+        Ok((status, value)) => write_json(&mut stream, status, value).await,
+        Err(e) => {
+            write_json(
+                &mut stream,
+                400,
+                json!({"ok": false, "error": format!("{e:#}")}),
+            )
+            .await
+        }
+    }
+}
+
+fn agent_upsert(state: &AgentState, body: &[u8]) -> Result<(u16, Value)> {
+    let map = parse_body(body)?;
+    let central_id = map
+        .get("central_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("central_id is required"))?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("name is required"))?;
+    let enabled = map.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let quota_bytes = optional_i64(&map, "quota_bytes").unwrap_or(None);
+    let expires_at = optional_i64(&map, "expires_at").unwrap_or(None);
+    let max_devices = map.get("max_devices").and_then(Value::as_i64).unwrap_or(3);
+    let rekey = map.get("rekey").and_then(Value::as_bool).unwrap_or(false);
+    let (key_id, token) = state.auth.sync_external_user(
+        central_id,
+        name,
+        enabled,
+        quota_bytes,
+        expires_at,
+        max_devices,
+        rekey,
+    )?;
+    Ok((200, json!({"ok": true, "key_id": key_id, "token": token})))
 }
