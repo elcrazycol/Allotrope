@@ -107,6 +107,13 @@ struct MenuBarView: View {
                 serverPicker
             }
 
+            if !model.metaLine.isEmpty {
+                Text(model.metaLine)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
             if model.status.state == "connected" {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.path.ecg")

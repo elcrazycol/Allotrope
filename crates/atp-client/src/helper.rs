@@ -40,6 +40,32 @@ struct ServerInfo {
     host: String,
 }
 
+#[derive(Debug, Default, Clone)]
+struct SubscriptionMeta {
+    user: Option<String>,
+    quota_bytes: Option<u64>,
+    expires_at: Option<u64>,
+    max_devices: Option<u16>,
+}
+
+impl SubscriptionMeta {
+    fn from_profile(profile: &Profile) -> Self {
+        let auth = profile
+            .first_server()
+            .and_then(|s| s.auth.as_ref())
+            .or_else(|| profile.servers.iter().find_map(|s| s.auth.as_ref()));
+        match auth {
+            Some(auth) => Self {
+                user: auth.user.clone(),
+                quota_bytes: auth.quota_bytes,
+                expires_at: auth.expires_at,
+                max_devices: auth.max_devices,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Response {
     ok: bool,
@@ -51,6 +77,14 @@ struct Response {
     servers: Option<Vec<ServerInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pings: Option<Vec<ServerPing>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_devices: Option<u16>,
     status: StatusSnapshot,
 }
 
@@ -62,11 +96,18 @@ struct SessionHandle {
 struct Shared {
     status: Arc<ClientStatus>,
     name: std::sync::Mutex<String>,
+    meta: std::sync::Mutex<SubscriptionMeta>,
     session: Mutex<Option<SessionHandle>>,
     session_gen: AtomicU64,
 }
 
 impl Shared {
+    fn remember_profile(&self, profile: &Profile) {
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = profile.name.clone();
+        *self.meta.lock().unwrap_or_else(|e| e.into_inner()) =
+            SubscriptionMeta::from_profile(profile);
+    }
+
     fn response(&self, ok: bool, error: Option<String>) -> Response {
         self.response_full(ok, error, None, None)
     }
@@ -78,12 +119,17 @@ impl Shared {
         servers: Option<Vec<ServerInfo>>,
         pings: Option<Vec<ServerPing>>,
     ) -> Response {
+        let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Response {
             ok,
             error,
             name: Some(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             servers,
             pings,
+            user: meta.user,
+            quota_bytes: meta.quota_bytes,
+            expires_at: meta.expires_at,
+            max_devices: meta.max_devices,
             status: self.status.snapshot(),
         }
     }
@@ -118,6 +164,7 @@ pub async fn run_helper(socket_path: &str) -> Result<()> {
     let shared = Arc::new(Shared {
         status: Arc::new(ClientStatus::new()),
         name: std::sync::Mutex::new(String::new()),
+        meta: std::sync::Mutex::new(SubscriptionMeta::default()),
         session: Mutex::new(None),
         session_gen: AtomicU64::new(0),
     });
@@ -176,7 +223,7 @@ fn handle_describe(shared: &Arc<Shared>, req: &Request) -> Response {
         Ok(p) => p,
         Err(e) => return shared.response(false, Some(format!("{e:#}"))),
     };
-    *shared.name.lock().unwrap_or_else(|e| e.into_inner()) = profile.name.clone();
+    shared.remember_profile(&profile);
     let servers = server_infos(&profile);
     shared.response_full(true, None, Some(servers), None)
 }
@@ -189,7 +236,7 @@ async fn handle_ping_servers(shared: &Arc<Shared>, req: Request) -> Response {
         Ok(p) => p,
         Err(e) => return shared.response(false, Some(format!("{e:#}"))),
     };
-    *shared.name.lock().unwrap_or_else(|e| e.into_inner()) = profile.name.clone();
+    shared.remember_profile(&profile);
     let carrier = req
         .carrier
         .as_deref()
@@ -239,7 +286,7 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
     // Drop a finished handle before starting a new session.
     *session = None;
 
-    *shared.name.lock().unwrap_or_else(|e| e.into_inner()) = profile.name.clone();
+    shared.remember_profile(&profile);
     let initial_carrier = profile
         .first_server()
         .and_then(|s| s.effective_carrier(carrier_override.as_deref()).ok())

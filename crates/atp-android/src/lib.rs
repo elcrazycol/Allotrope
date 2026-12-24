@@ -148,6 +148,14 @@ fn describe(key: &str, carrier: &str, selection: &str) -> Result<String, String>
         .iter()
         .map(|s| json!({"name": s.name, "host": s.host}))
         .collect();
+    let auth = preview
+        .auth
+        .as_ref()
+        .or_else(|| profile.servers.iter().find_map(|s| s.auth.as_ref()));
+    let meta_user = auth.and_then(|a| a.user.clone());
+    let meta_quota = auth.and_then(|a| a.quota_bytes);
+    let meta_expires = auth.and_then(|a| a.expires_at);
+    let meta_max_devices = auth.and_then(|a| a.max_devices);
     Ok(json!({
         "ok": true,
         "name": profile.name,
@@ -159,6 +167,10 @@ fn describe(key: &str, carrier: &str, selection: &str) -> Result<String, String>
         "mtu": l3.mtu,
         "fec": l3.fec,
         "server_input": l3.server,
+        "user": meta_user,
+        "quota_bytes": meta_quota,
+        "expires_at": meta_expires,
+        "max_devices": meta_max_devices,
     })
     .to_string())
 }

@@ -291,6 +291,7 @@ impl CentralStore {
                 .optional()?
                 .unwrap_or_default();
             let mut profile = sanitize_profile(server.profile.clone());
+            profile.name = server.name.clone();
             profile.auth = Some(AuthProfile {
                 token: Some(token),
                 user: Some(user.name.clone()),
@@ -697,6 +698,7 @@ impl CentralStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| server.name.clone());
+        server.name = name.clone();
         let host = server.host.clone();
         // Refuse duplicate host+port+pubkey.
         {

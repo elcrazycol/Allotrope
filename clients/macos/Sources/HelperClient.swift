@@ -36,6 +36,10 @@ struct HelperResponse: Decodable {
     let name: String?
     let servers: [HelperServer]?
     let pings: [HelperPing]?
+    let user: String?
+    let quota_bytes: UInt64?
+    let expires_at: UInt64?
+    let max_devices: Int?
     let status: HelperStatus?
 }
 

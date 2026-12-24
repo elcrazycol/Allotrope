@@ -33,7 +33,9 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -41,9 +43,13 @@ import java.util.Map;
 
 public class MainActivity extends Activity {
     private static final int REQ_VPN = 1001;
+    private static final int REQ_QR = 1002;
 
     private static final String SELECTION_AUTO = "__auto__";
     private static final String PREF_SERVER = "server";
+    private static final String PREF_SHOW_USER = "show_user";
+    private static final String PREF_SHOW_QUOTA = "show_quota";
+    private static final String PREF_SHOW_EXPIRES = "show_expires";
 
     private static final int COLOR_BG = 0xFF0B0F14;
     private static final int COLOR_TEXT = 0xFFF2F5F9;
@@ -70,7 +76,12 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private TextView pingView;
     private TextView errorView;
+    private TextView infoView;
     private TextView settingsButton;
+    private LinearLayout customizationSection;
+    private MiniSwitch showUserSwitch;
+    private MiniSwitch showQuotaSwitch;
+    private MiniSwitch showExpiresSwitch;
 
     private EditText keyInput;
     private final TextView[] protocolViews = new TextView[3];
@@ -83,6 +94,10 @@ public class MainActivity extends Activity {
     // Server catalog + picker state.
     private String[] serverNames = new String[0];
     private String subscriptionName = "";
+    private String metaUser = "";
+    private long metaQuotaBytes = -1;
+    private long metaExpiresAt = -1;
+    private int metaMaxDevices = 0;
     private Dialog serverDialog;
     private TextView pingAllButton;
     private final List<ServerRow> serverRowsList = new ArrayList<>();
@@ -236,6 +251,16 @@ public class MainActivity extends Activity {
         mainScreen.addView(pingView, lp(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 6));
 
+        infoView = new TextView(this);
+        infoView.setTextColor(COLOR_SECONDARY);
+        infoView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        infoView.setGravity(Gravity.CENTER);
+        infoView.setMaxWidth(dp(320));
+        infoView.setPadding(dp(12), 0, dp(12), 0);
+        infoView.setVisibility(View.GONE);
+        mainScreen.addView(infoView, lp(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 4));
+
         errorView = new TextView(this);
         errorView.setTextColor(COLOR_ERROR);
         errorView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -325,6 +350,17 @@ public class MainActivity extends Activity {
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
         keyRow.addView(keyInput, inputParams);
 
+        ImageView scanButton = new ImageView(this);
+        scanButton.setImageResource(R.drawable.ic_qr_scan);
+        scanButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        scanButton.setPadding(dp(11), dp(11), dp(11), dp(11));
+        scanButton.setBackgroundResource(rippleBackground());
+        scanButton.setClickable(true);
+        scanButton.setFocusable(true);
+        scanButton.setContentDescription("Сканировать QR-код подписки");
+        scanButton.setOnClickListener(v -> openQrScanner());
+        keyRow.addView(scanButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
         ImageView pasteButton = new ImageView(this);
         pasteButton.setImageResource(R.drawable.ic_clipboard);
         pasteButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -369,6 +405,24 @@ public class MainActivity extends Activity {
             protocolRow.addView(option, optionParams);
             protocolViews[i] = option;
         }
+
+        customizationSection = new LinearLayout(this);
+        customizationSection.setOrientation(LinearLayout.VERTICAL);
+        customizationSection.setVisibility(View.GONE);
+
+        TextView customLabel = new TextView(this);
+        customLabel.setText("Главный экран");
+        customLabel.setTextColor(COLOR_SECONDARY);
+        customLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        customLabel.setTypeface(medium());
+        customizationSection.addView(customLabel, lp(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 26));
+
+        showUserSwitch = addCustomRow(customizationSection, "Имя пользователя", PREF_SHOW_USER);
+        showQuotaSwitch = addCustomRow(customizationSection, "Лимит трафика", PREF_SHOW_QUOTA);
+        showExpiresSwitch = addCustomRow(customizationSection, "Срок действия", PREF_SHOW_EXPIRES);
+        column.addView(customizationSection, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         scroll.addView(column, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
@@ -439,6 +493,87 @@ public class MainActivity extends Activity {
         }
     }
 
+    private MiniSwitch addCustomRow(LinearLayout parent, String title, String prefKey) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(2), dp(4), dp(2), dp(4));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setBackgroundResource(rippleBackground());
+
+        TextView label = new TextView(this);
+        label.setText(title);
+        label.setTextColor(COLOR_TEXT_SOFT);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        row.addView(label, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        MiniSwitch toggle = new MiniSwitch(this);
+        toggle.setContentDescription(title);
+        toggle.setChecked(prefs.getBoolean(prefKey, false));
+        toggle.setListener(checked -> {
+            prefs.edit().putBoolean(prefKey, checked).apply();
+            refreshInfoView();
+        });
+        row.addView(toggle, new LinearLayout.LayoutParams(dp(44), dp(30)));
+        row.setOnClickListener(v -> toggle.toggle());
+        parent.addView(row, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return toggle;
+    }
+
+    private void openQrScanner() {
+        keyInput.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        startActivityForResult(new Intent(this, QrScannerActivity.class), REQ_QR);
+    }
+
+    private String formatBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " Б";
+        }
+        String[] units = {"КБ", "МБ", "ГБ", "ТБ"};
+        double value = bytes;
+        int index = -1;
+        do {
+            value /= 1024.0;
+            index++;
+        } while (value >= 1024.0 && index < units.length - 1);
+        if (Math.abs(value - Math.rint(value)) < 0.05) {
+            return String.format(Locale.US, "%.0f %s", value, units[index]);
+        }
+        return String.format(Locale.US, "%.1f %s", value, units[index]);
+    }
+
+    private void refreshInfoView() {
+        if (infoView == null) {
+            return;
+        }
+        List<String> parts = new ArrayList<>();
+        if (prefs.getBoolean(PREF_SHOW_USER, false) && !metaUser.isEmpty()) {
+            parts.add(metaUser);
+        }
+        if (prefs.getBoolean(PREF_SHOW_QUOTA, false)) {
+            parts.add(metaQuotaBytes >= 0 ? "лимит " + formatBytes(metaQuotaBytes) : "без лимита");
+        }
+        if (prefs.getBoolean(PREF_SHOW_EXPIRES, false)) {
+            if (metaExpiresAt > 0) {
+                String date = new SimpleDateFormat("dd.MM.yyyy", Locale.US)
+                        .format(new Date(metaExpiresAt * 1000L));
+                parts.add("до " + date);
+            } else {
+                parts.add("бессрочно");
+            }
+        }
+        if (parts.isEmpty()) {
+            infoView.setText("");
+            infoView.setVisibility(View.GONE);
+        } else {
+            infoView.setText(android.text.TextUtils.join(" · ", parts));
+            infoView.setVisibility(View.VISIBLE);
+        }
+    }
+
     private void pasteFromClipboard() {
         ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboard == null || !clipboard.hasPrimaryClip()) {
@@ -497,6 +632,11 @@ public class MainActivity extends Activity {
                 return;
             }
             subscriptionName = result.optString("name", "");
+            metaUser = result.isNull("user") ? "" : result.optString("user", "");
+            metaQuotaBytes = result.isNull("quota_bytes") ? -1 : result.optLong("quota_bytes", -1);
+            metaExpiresAt = result.isNull("expires_at") ? -1 : result.optLong("expires_at", -1);
+            metaMaxDevices = result.isNull("max_devices") ? 0 : result.optInt("max_devices", 0);
+            refreshInfoView();
             JSONArray array = result.optJSONArray("servers");
             if (array != null) {
                 List<String> names = new ArrayList<>();
@@ -557,6 +697,9 @@ public class MainActivity extends Activity {
         setupScreen.setVisibility(View.VISIBLE);
         setupError.setVisibility(View.GONE);
         cancelButton.setVisibility(editing ? View.VISIBLE : View.GONE);
+        if (customizationSection != null) {
+            customizationSection.setVisibility(editing ? View.VISIBLE : View.GONE);
+        }
         String key = storedKey();
         keyInput.setText(key);
         keyInput.setSelection(0);
@@ -949,6 +1092,14 @@ public class MainActivity extends Activity {
             } else {
                 VpnState.set("disconnected", -1, -1, "");
                 updateUi();
+            }
+        } else if (requestCode == REQ_QR && resultCode == RESULT_OK && data != null) {
+            String text = data.getStringExtra(QrScannerActivity.EXTRA_TEXT);
+            if (text != null && !text.trim().isEmpty()) {
+                keyInput.setText(text.trim());
+                keyInput.setSelection(0);
+                setupError.setVisibility(View.GONE);
+                keyInput.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             }
         }
     }

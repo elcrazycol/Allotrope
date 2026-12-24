@@ -13,6 +13,10 @@ final class AppModel: ObservableObject {
 
     @Published var status: HelperStatus = .disconnected
     @Published var profileName: String = ""
+    @Published var metaUser: String = ""
+    @Published var metaQuotaBytes: UInt64?
+    @Published var metaExpiresAt: UInt64?
+    @Published var metaMaxDevices: Int?
     @Published var key: String
     @Published var carrierChoice: String
     @Published var serverSelection: String
@@ -73,6 +77,39 @@ final class AppModel: ObservableObject {
         return "—"
     }
 
+    private func formatBytes(_ bytes: UInt64) -> String {
+        let units = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+        if bytes < 1024 { return "\(bytes) Б" }
+        var value = Double(bytes)
+        var index = 0
+        while value >= 1024 && index < units.count - 1 {
+            value /= 1024
+            index += 1
+        }
+        if abs(value - value.rounded()) < 0.05 {
+            return "\(Int(value.rounded())) \(units[index])"
+        }
+        return String(format: "%.1f %@", value, units[index])
+    }
+
+    private func formatExpiry(_ timestamp: UInt64) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd.MM.yyyy"
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
+    }
+
+    var metaLine: String {
+        var parts: [String] = []
+        if !metaUser.isEmpty { parts.append(metaUser) }
+        if let quota = metaQuotaBytes {
+            parts.append(quota == 0 ? "лимит 0 Б" : "лимит \(formatBytes(quota))")
+        }
+        if let expires = metaExpiresAt {
+            parts.append(expires > 0 ? "до \(formatExpiry(expires))" : "бессрочно")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var statusTitle: String {
         switch status.state {
         case "connected":
@@ -112,6 +149,10 @@ final class AppModel: ObservableObject {
         if changed {
             servers = []
             pings = [:]
+            metaUser = ""
+            metaQuotaBytes = nil
+            metaExpiresAt = nil
+            metaMaxDevices = nil
             refreshCatalog()
             if status.isOn { disconnect() }
         } else if carrier != carrierChoice && status.isOn {
@@ -146,6 +187,7 @@ final class AppModel: ObservableObject {
                         UserDefaults.standard.set(self.serverSelection, forKey: "serverSelection")
                     }
                 }
+                self.applyMeta(response)
             }
         }
     }
@@ -236,10 +278,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func applyMeta(_ response: HelperResponse) {
+        if let user = response.user {
+            metaUser = user
+        }
+        metaQuotaBytes = response.quota_bytes
+        metaExpiresAt = response.expires_at
+        metaMaxDevices = response.max_devices
+    }
+
     private func apply(_ response: HelperResponse) {
         if let name = response.name, !name.isEmpty {
             profileName = name
         }
+        applyMeta(response)
         if let next = response.status {
             let oldState = status.state
             status = next
