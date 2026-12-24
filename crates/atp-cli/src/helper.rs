@@ -16,7 +16,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex};
 
 use crate::client::{
-    l3_options_for_server, ping_all_servers, run_l3, select_server_for_connect, ServerPing,
+    l3_options_with_failover, ping_all_servers, run_l3_with_failover, select_server_for_connect,
+    ServerPing,
 };
 use crate::profile::Profile;
 use crate::status::{ClientStatus, StatusSnapshot};
@@ -274,7 +275,8 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
                 return;
             }
         };
-        let options = match l3_options_for_server(
+        let (options, failovers) = match l3_options_with_failover(
+            &profile,
             &chosen,
             carrier_override.as_deref(),
             true,
@@ -284,7 +286,7 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
         )
         .await
         {
-            Ok(options) => options,
+            Ok(plan) => plan,
             Err(e) => {
                 status.set_error(format!("{e:#}"));
                 eprintln!("helper: cannot prepare tunnel: {e:#}");
@@ -300,7 +302,10 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
 
         let backup = setup_network().await;
         let result = match crate::tun::open_tun() {
-            Ok(dev) => run_l3(dev, &options, Some(cancel_rx), status.clone()).await,
+            Ok(dev) => {
+                run_l3_with_failover(dev, &options, failovers, Some(cancel_rx), status.clone())
+                    .await
+            }
             Err(e) => {
                 let msg = format!("failed to open TUN device: {e}");
                 status.set_error(msg.clone());

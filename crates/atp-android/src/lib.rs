@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use atp_cli::client::{
-    l3_options_for_server, probe_profile_server, run_l3, select_server_for_connect, L3Options,
+    l3_options_with_failover, probe_profile_server, run_l3_with_failover,
+    select_server_for_connect, L3Options,
 };
 use atp_cli::profile::{Profile, ServerProfile};
 use atp_cli::status::ClientStatus;
@@ -235,22 +236,24 @@ fn start_session(fd: jint, key: &str, carrier: &str, selection: &str) -> Result<
                     status_worker.set_disconnected();
                     return;
                 }
-                let options: L3Options = match l3_options_for_server(
-                    &chosen,
-                    carrier_owned.as_deref(),
-                    false,
-                    "none",
-                    false,
-                    false,
-                )
-                .await
-                {
-                    Ok(options) => options,
-                    Err(e) => {
-                        status_worker.set_error(format!("{e:#}"));
-                        return;
-                    }
-                };
+                let (options, failovers): (L3Options, Vec<L3Options>) =
+                    match l3_options_with_failover(
+                        &profile,
+                        &chosen,
+                        carrier_owned.as_deref(),
+                        false,
+                        "none",
+                        false,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(plan) => plan,
+                        Err(e) => {
+                            status_worker.set_error(format!("{e:#}"));
+                            return;
+                        }
+                    };
                 let dev = match TunDevice::from_fd(fd, "vpn") {
                     Ok(dev) => dev,
                     Err(e) => {
@@ -258,7 +261,14 @@ fn start_session(fd: jint, key: &str, carrier: &str, selection: &str) -> Result<
                         return;
                     }
                 };
-                if let Err(e) = run_l3(dev, &options, Some(cancel_rx), status_worker.clone()).await
+                if let Err(e) = run_l3_with_failover(
+                    dev,
+                    &options,
+                    failovers,
+                    Some(cancel_rx),
+                    status_worker.clone(),
+                )
+                .await
                 {
                     status_worker.set_error(format!("{e:#}"));
                 }

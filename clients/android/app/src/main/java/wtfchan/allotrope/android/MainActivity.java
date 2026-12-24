@@ -534,10 +534,16 @@ public class MainActivity extends Activity {
             return serverNames[0];
         }
         String selection = storedServer();
+        String current = VpnState.server;
         if (!isAutoSelection(selection)) {
+            if ("connected".equals(VpnState.state)
+                    && current != null
+                    && !current.isEmpty()
+                    && !current.equals(selection)) {
+                return selection + " → " + current;
+            }
             return selection;
         }
-        String current = VpnState.server;
         if (current != null && !current.isEmpty()) {
             return "Авто · " + current;
         }

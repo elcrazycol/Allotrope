@@ -71,7 +71,7 @@ sudo atp update
 | **M1** Ядро + plain UDP PoC | ✅ OSH (X25519+ML-KEM-768), AEAD-кадры, anti-replay, RS-FEC, надёжные потоки (ACK/SACK, ARQ, NewReno), CLI `ping`/`echo`/`bench` |
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
 | **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
-| **M4** Мульти-серверы, auto-select, миграция | 🟡 несколько серверов в одном ключе `ATP1-…`: выбор сервера и «Авто» по лучшему пингу в Android/macOS, пинг всех серверов, `atp profile-merge`; пул/миграция сессий — дальше |
+| **M4** Мульти-серверы, auto-select, миграция | 🟡 несколько серверов в одном ключе `ATP1-…`: выбор сервера и «Авто» по лучшему пингу в Android/macOS, пинг всех серверов, `atp profile-merge`, автоматический failover при недоступности активного сервера; пул серверов/карта сети — дальше |
 | **M5** TUN-клиенты Windows/macOS/Android | 🟡 macOS menu-bar клиент и Android VpnService-клиент готовы (`clients/macos`, `clients/android`), L3 data plane + FEC, `atp tun`; остался Windows Wintun |
 | **M6** QUIC/CDN/survival | ⏳ |
 
@@ -287,4 +287,4 @@ docs/
 
 - **Полировка (следующее):** адаптивный FEC/dup по потерям, 20-мс каденция и комфорт-шум медиа-профиля, IPv6/dual-stack, авто-DNS, CLI-интеграция 0-RTT early data, персистентный anti-replay тикетов.
 - **M5b:** Windows Wintun + kill switch, автопереключение TLS ↔ Media по доступности/потерям, адаптивный FEC.
-- **M4:** пул серверов, карта сети, auto-select, dual-path/multi-carrier migration.
+- **M4:** пул серверов, карта сети, dual-path/multi-carrier migration (автовыбор и failover уже работают).

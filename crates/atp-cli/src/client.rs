@@ -214,12 +214,31 @@ struct ResumeCreds {
 
 #[derive(Clone)]
 struct ReconnectTarget {
+    server_name: String,
     server_input: String,
     server_addr: SocketAddr,
     carrier_opts: CarrierArgs,
     server_pub: [u8; 32],
     verbose: bool,
     status: Option<Arc<ClientStatus>>,
+    /// Install a host bypass route before dialing (desktop TUN clients).
+    configure_bypass: bool,
+}
+
+fn reconnect_target_from_l3(
+    opts: &L3Options,
+    status: Option<Arc<ClientStatus>>,
+) -> ReconnectTarget {
+    ReconnectTarget {
+        server_name: opts.server_name.clone(),
+        server_input: opts.server_input.clone(),
+        server_addr: opts.server_addr,
+        carrier_opts: opts.carrier.clone(),
+        server_pub: opts.server_pub,
+        verbose: opts.verbose,
+        status,
+        configure_bypass: opts.configure,
+    }
 }
 
 enum ResumeReply {
@@ -327,69 +346,147 @@ async fn reconnect_once(
 
 async fn reconnect_supervisor(
     target: ReconnectTarget,
+    failovers: Vec<ReconnectTarget>,
     node: NodeHandle,
     mut events: mpsc::UnboundedReceiver<NodeEvent>,
     mut creds: ResumeCreds,
 ) {
+    let mut targets = Vec::with_capacity(1 + failovers.len());
+    targets.push(target);
+    targets.extend(failovers);
+    let status = targets[0].status.clone();
+    let verbose = targets[0].verbose;
+    let mut current = 0usize;
+
     while let Some(event) = events.recv().await {
         if event != NodeEvent::CarrierLost {
             continue;
         }
-        if let Some(status) = &target.status {
+        if let Some(status) = &status {
             status.set_reconnecting("reconnecting");
         }
         let mut delay = Duration::from_millis(200);
         loop {
-            match reconnect_once(&target, &creds).await {
-                Ok((carrier, session, ticket, sid, label)) => {
-                    let next_creds = ResumeCreds {
-                        session_id: sid,
-                        ticket: ticket.unwrap_or_default(),
-                    };
-                    match node.replace_transport(carrier, session).await {
-                        Ok(()) => {
-                            if let Some(status) = &target.status {
-                                status.set_reconnected(&label);
+            let count = targets.len();
+            let mut connected = false;
+            for offset in 0..count {
+                let idx = (current + offset) % count;
+                let candidate = targets[idx].clone();
+                if candidate.configure_bypass {
+                    if let SocketAddr::V4(v4) = candidate.server_addr {
+                        if let Err(e) = crate::tun::ensure_server_bypass(*v4.ip()) {
+                            if verbose {
+                                eprintln!(
+                                    "failover: cannot install bypass route for {} ({}): {e}",
+                                    candidate.server_name,
+                                    v4.ip()
+                                );
                             }
-                            creds = next_creds;
-                            break;
-                        }
-                        Err(values) => {
-                            let (carrier, session) = *values;
-                            // Node task died: retry with a fresh session if possible.
-                            let _ = (carrier, session);
-                            if target.verbose {
-                                eprintln!("reconnect: node ended; stopping supervisor");
-                            }
-                            return;
+                            continue;
                         }
                     }
                 }
-                Err(e) => {
-                    if target.verbose {
-                        eprintln!("reconnect attempt failed: {e:#}; retrying in {delay:?}");
+                let attempt_creds = if idx == current {
+                    creds.clone()
+                } else {
+                    // A different server has no session state/ticket for our
+                    // current session: it needs a fresh full handshake.
+                    ResumeCreds {
+                        session_id: 0,
+                        ticket: Vec::new(),
                     }
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(2));
+                };
+                let attempt = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    reconnect_once(&candidate, &attempt_creds),
+                )
+                .await;
+                match attempt {
+                    Ok(Ok((carrier, session, ticket, sid, label))) => {
+                        let next_creds = ResumeCreds {
+                            session_id: sid,
+                            ticket: ticket.unwrap_or_default(),
+                        };
+                        match node.replace_transport(carrier, session).await {
+                            Ok(()) => {
+                                if idx != current {
+                                    if verbose {
+                                        eprintln!(
+                                            "failover: switched to {} ({}) session {sid:08x}",
+                                            candidate.server_name, candidate.server_addr
+                                        );
+                                    }
+                                    if let Some(status) = &status {
+                                        status.set_server(&candidate.server_name);
+                                    }
+                                }
+                                if let Some(status) = &status {
+                                    status.set_reconnected(&label);
+                                }
+                                creds = next_creds;
+                                current = idx;
+                                connected = true;
+                                break;
+                            }
+                            Err(values) => {
+                                let (carrier, session) = *values;
+                                // Node task died: retry with a fresh session if possible.
+                                let _ = (carrier, session);
+                                if verbose {
+                                    eprintln!("reconnect: node ended; stopping supervisor");
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if verbose {
+                            eprintln!(
+                                "reconnect attempt failed on {} ({}): {e:#}",
+                                candidate.server_name, candidate.server_addr
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        if verbose {
+                            eprintln!(
+                                "reconnect attempt timed out on {} ({})",
+                                candidate.server_name, candidate.server_addr
+                            );
+                        }
+                    }
                 }
             }
+            if connected {
+                break;
+            }
+            if verbose {
+                eprintln!(
+                    "reconnect: all {} server(s) failed; retrying in {delay:?}",
+                    targets.len()
+                );
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(2));
         }
     }
 }
 
 fn spawn_reconnect(
     target: ReconnectTarget,
+    failovers: Vec<ReconnectTarget>,
     node: NodeHandle,
     events: mpsc::UnboundedReceiver<NodeEvent>,
     creds: ResumeCreds,
 ) {
     if target.verbose {
         eprintln!(
-            "reconnect supervisor started (session {:08x})",
-            creds.session_id
+            "reconnect supervisor started (session {:08x}, {} failover server(s))",
+            creds.session_id,
+            failovers.len()
         );
     }
-    tokio::spawn(reconnect_supervisor(target, node, events, creds));
+    tokio::spawn(reconnect_supervisor(target, failovers, node, events, creds));
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -718,13 +815,16 @@ pub async fn run_socks(
     if let Some(ticket) = ticket.filter(|t| !t.is_empty()) {
         spawn_reconnect(
             ReconnectTarget {
+                server_name: server_input.to_string(),
                 server_input: server_input.to_string(),
                 server_addr,
                 carrier_opts: opts.clone(),
                 server_pub,
                 verbose,
                 status: None,
+                configure_bypass: false,
             },
+            Vec::new(),
             node.clone(),
             event_rx,
             ResumeCreds { session_id, ticket },
@@ -1030,6 +1130,81 @@ pub async fn l3_options_for_server(
     })
 }
 
+/// Build the primary L3 options plus a list of compatible fallback servers
+/// (resolved ahead of time while the physical network is still available).
+pub async fn l3_options_with_failover(
+    profile: &Profile,
+    chosen: &ServerProfile,
+    carrier_override: Option<&str>,
+    configure: bool,
+    routes: &str,
+    auto_ping: bool,
+    verbose: bool,
+) -> Result<(L3Options, Vec<L3Options>)> {
+    let primary = l3_options_for_server(
+        chosen,
+        carrier_override,
+        configure,
+        routes,
+        auto_ping,
+        verbose,
+    )
+    .await?;
+    let mut set: JoinSet<(usize, Result<L3Options>)> = JoinSet::new();
+    for (idx, server) in profile.servers.iter().cloned().enumerate() {
+        if server.host.eq_ignore_ascii_case(&chosen.host)
+            && server.port == chosen.port
+            && server.pubkey.eq_ignore_ascii_case(&chosen.pubkey)
+        {
+            continue;
+        }
+        let carrier = carrier_override.map(str::to_string);
+        let routes_owned = routes.to_string();
+        set.spawn(async move {
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(3),
+                l3_options_for_server(
+                    &server,
+                    carrier.as_deref(),
+                    configure,
+                    &routes_owned,
+                    auto_ping,
+                    verbose,
+                ),
+            )
+            .await;
+            let result = match resolved {
+                Ok(Ok(opts)) => Ok(opts),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(anyhow!("DNS timeout resolving {}", server.host)),
+            };
+            (idx, result)
+        });
+    }
+    let mut collected: Vec<Option<L3Options>> = vec![None; profile.servers.len()];
+    while let Some(joined) = set.join_next().await {
+        let Ok((idx, result)) = joined else {
+            continue;
+        };
+        if let Ok(options) = result {
+            let compatible = options
+                .carrier
+                .carrier
+                .eq_ignore_ascii_case(&primary.carrier.carrier)
+                && options.local_ip == primary.local_ip
+                && options.peer_ip == primary.peer_ip
+                && options.netmask == primary.netmask
+                && options.mtu == primary.mtu
+                && options.l3_fec == primary.l3_fec;
+            if compatible {
+                collected[idx] = Some(options);
+            }
+        }
+    }
+    let failovers = collected.into_iter().flatten().collect();
+    Ok((primary, failovers))
+}
+
 /// Run an L3 tunnel over an already-opened TUN device.
 ///
 /// Updates `status` (connecting → connected, live RTT, errors) and stops
@@ -1040,43 +1215,96 @@ pub async fn run_l3(
     cancel: Option<watch::Receiver<bool>>,
     status: Arc<ClientStatus>,
 ) -> Result<()> {
+    run_l3_with_failover(dev, opts, Vec::new(), cancel, status).await
+}
+
+/// Like [`run_l3`], but automatically fails over to the supplied fallback
+/// server options when the primary server cannot be reached either at startup
+/// or after a mid-session carrier loss.
+pub async fn run_l3_with_failover(
+    dev: TunDevice,
+    opts: &L3Options,
+    failovers: Vec<L3Options>,
+    cancel: Option<watch::Receiver<bool>>,
+    status: Arc<ClientStatus>,
+) -> Result<()> {
     if !(opts.carrier.is_tls() || opts.carrier.is_media()) {
         bail!("L3 tunnel requires `tls` or `media` carrier");
     }
     let ifname = dev.name().to_string();
-    status.set_connecting_on(&opts.carrier.carrier, &opts.server_name);
 
-    let conn = match connect(
-        &opts.server_input,
-        opts.server_addr,
-        &opts.carrier,
-        opts.server_pub,
-    )
-    .await
-    {
-        Ok(conn) => conn,
-        Err(e) => {
-            status.set_error(format!("{e:#}"));
-            return Err(e);
+    let mut candidates: Vec<L3Options> = Vec::with_capacity(1 + failovers.len());
+    candidates.push(opts.clone());
+    candidates.extend(failovers);
+
+    let mut last_error: Option<anyhow::Error> = None;
+    let mut chosen_index: Option<usize> = None;
+    let mut chosen_conn: Option<Conn> = None;
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            status.set_disconnected();
+            return Ok(());
         }
+        status.set_connecting_on(&candidate.carrier.carrier, &candidate.server_name);
+        if idx > 0 {
+            status.set_message("reconnecting");
+        }
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(6),
+            connect(
+                &candidate.server_input,
+                candidate.server_addr,
+                &candidate.carrier,
+                candidate.server_pub,
+            ),
+        )
+        .await;
+        let failure = match attempt {
+            Ok(Ok(conn)) => {
+                chosen_index = Some(idx);
+                chosen_conn = Some(conn);
+                break;
+            }
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some(anyhow!(
+                "connect to {} ({}) timed out",
+                candidate.server_name,
+                candidate.server_addr
+            )),
+        };
+        if let Some(e) = failure {
+            if opts.verbose {
+                eprintln!(
+                    "initial connect to {} ({}) failed: {e:#}",
+                    candidate.server_name, candidate.server_addr
+                );
+            }
+            last_error = Some(e);
+        }
+    }
+    let (Some(chosen_index), Some(conn)) = (chosen_index, chosen_conn) else {
+        let e = last_error.unwrap_or_else(|| anyhow!("no servers available"));
+        status.set_error(format!("{e:#}"));
+        return Err(e);
     };
+    let active = candidates[chosen_index].clone();
     print_connected(&conn);
 
     let mut added_routes: Vec<String> = Vec::new();
-    if opts.configure {
+    if active.configure {
         if let Err(e) = crate::tun::configure_interface(
             &ifname,
-            opts.local_ip,
-            Some(opts.peer_ip),
-            &opts.netmask,
-            opts.mtu,
+            active.local_ip,
+            Some(active.peer_ip),
+            &active.netmask,
+            active.mtu,
         ) {
             let e = anyhow::Error::from(e)
                 .context(format!("failed to configure TUN interface {ifname}"));
             status.set_error(format!("{e:#}"));
             return Err(e);
         }
-        if let SocketAddr::V4(v4) = opts.server_addr {
+        if let SocketAddr::V4(v4) = active.server_addr {
             if let Err(e) = crate::tun::ensure_server_bypass(*v4.ip()) {
                 let e = anyhow::Error::from(e).context(
                     "cannot install a bypass route for the server; refusing to route the carrier into the tunnel",
@@ -1085,7 +1313,7 @@ pub async fn run_l3(
                 return Err(e);
             }
         }
-        let routes_trimmed = opts.routes.trim();
+        let routes_trimmed = active.routes.trim();
         if !routes_trimmed.eq_ignore_ascii_case("none") && !routes_trimmed.is_empty() {
             for cidr in routes_trimmed
                 .split(',')
@@ -1106,7 +1334,7 @@ pub async fn run_l3(
         }
         println!(
             "TUN {ifname} up: local {}, peer {}, netmask {}, mtu {}, routes {}",
-            opts.local_ip, opts.peer_ip, opts.netmask, opts.mtu, opts.routes
+            active.local_ip, active.peer_ip, active.netmask, active.mtu, active.routes
         );
     } else {
         println!("TUN {ifname} opened (no-config mode)");
@@ -1116,9 +1344,16 @@ pub async fn run_l3(
     let ticket = conn.ticket.clone();
     status.set_connected(&conn.label, conn.handshake_ms);
 
+    let failover_targets: Vec<ReconnectTarget> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != chosen_index)
+        .map(|(_, options)| reconnect_target_from_l3(options, Some(status.clone())))
+        .collect();
+    let has_reconnect =
+        ticket.as_ref().is_some_and(|t| !t.is_empty()) || !failover_targets.is_empty();
     let (tun_tx, tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let has_reconnect = ticket.as_ref().is_some_and(|t| !t.is_empty());
     // With a reconnect supervisor, keep the session (streams/L3) alive
     // indefinitely while it retries; without one, use the short default grace.
     let carrier_lost_grace = if has_reconnect { 0 } else { 60 };
@@ -1126,24 +1361,21 @@ pub async fn run_l3(
         conn.carrier,
         conn.session,
         NodeRole::Client,
-        NodeConfig::client_l3(opts.verbose, tun_tx)
-            .with_l3_fec(opts.l3_fec)
+        NodeConfig::client_l3(active.verbose, tun_tx)
+            .with_l3_fec(active.l3_fec)
             .with_event_tx(event_tx)
             .with_carrier_lost_grace_secs(carrier_lost_grace),
     );
-    if let Some(ticket) = ticket.filter(|t| !t.is_empty()) {
+    if has_reconnect {
         spawn_reconnect(
-            ReconnectTarget {
-                server_input: opts.server_input.clone(),
-                server_addr: opts.server_addr,
-                carrier_opts: opts.carrier.clone(),
-                server_pub: opts.server_pub,
-                verbose: opts.verbose,
-                status: Some(status.clone()),
-            },
+            reconnect_target_from_l3(&active, Some(status.clone())),
+            failover_targets,
             node.clone(),
             event_rx,
-            ResumeCreds { session_id, ticket },
+            ResumeCreds {
+                session_id,
+                ticket: ticket.unwrap_or_default(),
+            },
         );
     }
     let (mut reader, mut writer) = dev.split();
@@ -1162,7 +1394,7 @@ pub async fn run_l3(
     // (Android shows the ping only after the user taps the label).
     let ping_node = node.clone();
     let ping_status = status.clone();
-    let auto_ping = opts.auto_ping;
+    let auto_ping = active.auto_ping;
     let ping_task = tokio::spawn(async move {
         async fn measure_once(node: &NodeHandle, status: &ClientStatus) {
             if status.state() == crate::status::State::Connected {
@@ -1227,7 +1459,7 @@ pub async fn run_l3(
                     break "TUN closed";
                 }
                 Ok(n) => {
-                    if opts.verbose {
+                    if active.verbose {
                         eprintln!("tun: read {n} bytes");
                     }
                     // The v1 L3 plane is IPv4-only; drop IPv6 packets (Android
@@ -1251,10 +1483,10 @@ pub async fn run_l3(
     writer_task.abort();
     ping_task.abort();
     reconnect_watch_task.abort();
-    if opts.configure {
+    if active.configure {
         for cidr in &added_routes {
             if let Err(e) = crate::tun::remove_route(&ifname, cidr) {
-                if opts.verbose {
+                if active.verbose {
                     eprintln!("route cleanup {cidr} via {ifname}: {e}");
                 }
             }
@@ -1321,4 +1553,106 @@ pub async fn run_tun(
         l3_fec,
     };
     run_l3(dev, &options, None, Arc::new(ClientStatus::new())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Profile;
+
+    fn server(
+        profile: &Profile,
+        name: &str,
+        host: &str,
+        port: u16,
+    ) -> crate::profile::ServerProfile {
+        let template = profile.servers[0].clone();
+        let mut s = crate::profile::ServerProfile::default_for(host, &template.pubkey, name);
+        s.port = port;
+        s.tls.sni = template.tls.sni.clone();
+        s
+    }
+
+    #[tokio::test]
+    async fn l3_failover_plan_includes_compatible_servers_in_order() {
+        let base =
+            crate::profile::ServerProfile::default_for("127.0.0.1", &"11".repeat(32), "Primary");
+        let profile = Profile {
+            v: 2,
+            name: "test".to_string(),
+            servers: vec![
+                base.clone(),
+                server(
+                    &Profile {
+                        v: 2,
+                        name: "x".into(),
+                        servers: vec![base.clone()],
+                    },
+                    "Second",
+                    "127.0.0.2",
+                    443,
+                ),
+                server(
+                    &Profile {
+                        v: 2,
+                        name: "x".into(),
+                        servers: vec![base.clone()],
+                    },
+                    "Third",
+                    "127.0.0.3",
+                    443,
+                ),
+            ],
+        };
+        let (primary, failovers) = l3_options_with_failover(
+            &profile,
+            &profile.servers[0],
+            Some("tls"),
+            false,
+            "none",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(primary.server_name, "Primary");
+        let names: Vec<String> = failovers.into_iter().map(|o| o.server_name).collect();
+        assert_eq!(names, vec!["Second".to_string(), "Third".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn l3_failover_plan_skips_incompatible_tunnel_addresses() {
+        let base =
+            crate::profile::ServerProfile::default_for("127.0.0.1", &"22".repeat(32), "Primary");
+        let mut media =
+            crate::profile::ServerProfile::default_for("127.0.0.2", &"22".repeat(32), "MediaOnly");
+        media.carrier = "media".to_string();
+        let mut different = crate::profile::ServerProfile::default_for(
+            "127.0.0.3",
+            &"22".repeat(32),
+            "DifferentAddr",
+        );
+        different.tls.address = "10.99.0.2".to_string();
+        let profile = Profile {
+            v: 2,
+            name: "test".to_string(),
+            servers: vec![base.clone(), media, different],
+        };
+        let (_, failovers) = l3_options_with_failover(
+            &profile,
+            &profile.servers[0],
+            Some("tls"),
+            false,
+            "none",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = failovers.into_iter().map(|o| o.server_name).collect();
+        // MediaOnly uses TLS via the explicit carrier override, so it is
+        // compatible; DifferentAddr has a different tunnel IP and must be
+        // skipped.
+        assert_eq!(names, vec!["MediaOnly".to_string()]);
+    }
 }

@@ -34,7 +34,6 @@
           <a class="btn btn-ghost" href="clients.html">Клиенты Android / macOS</a>
           <a class="btn btn-ghost" href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Скачать ↗</a>
         </div>
-        <p style="color:var(--muted);font-size:13px;margin-top:18px">Debian 12/13 · Ubuntu 22.04/24.04 · KVM · 1 vCPU / 1 ГБ RAM · домен желателен (TLS), без домена — Media-only</p>
       </div>
       <div class="hero-art">
         <img src="img/terminal-install.svg" alt="Пример установки Allotrope одной командой">
@@ -42,15 +41,44 @@
     </div>
   </section>
 
-  <section class="section">
+  <section class="section minimal-section">
     <div class="wrap">
-      <h2>Почему это работает</h2>
-      <p class="sub">Никаких самописных «выглядит как случайные байты» протоколов: на проводе — легитимные транспортные профили, а внутри — собственное шифрование с постквантовым обменом ключей.</p>
-      <div class="cards">
-        <div class="card"><div class="ico">🔒</div><h3>TLS 1.3 + WebSocket</h3><p>TCP/443 неотличим от обычного HTTPS: валидный Let's Encrypt сертификат и decoy-сайт «Kestrel Metrics» для активных зондов.</p></div>
-        <div class="card green"><div class="ico">🎙️</div><h3>DTLS-SRTP media</h3><p>UDP/443 как WebRTC-голос: DTLS 1.2, SRTP_AEAD_AES_128_GCM, RTP-заголовки, STUN-ответы и шейпинг медиа-пакетов.</p></div>
-        <div class="card"><div class="ico">⚡</div><h3>Быстрый и живучий</h3><p>FEC 4+1 для L3, 0-RTT resume сессий, автоматическое переподключение при обрыве, keepalive для NAT, живой ping по нажатию.</p></div>
-        <div class="card green"><div class="ico">📱</div><h3>Клиенты как часы</h3><p>Минималистичные Android (VpnService + виджет 1×1) и macOS (menu bar) клиенты. Один ключ <code>ATP1-…</code> может содержать несколько серверов: «Авто» по лучшему пингу или ручной выбор.</p></div>
+      <div class="section-head">
+        <div>
+          <div class="section-kicker">ATP/1</div>
+          <h2>Как это работает?</h2>
+        </div>
+        <p class="sub">Никаких самописных «выглядит как случайные байты» протоколов: на проводе — легитимные транспортные профили, а внутри — собственное шифрование с постквантовым обменом ключей.</p>
+      </div>
+      <div class="minimal-grid">
+        <article class="minimal-item">
+          <span class="num">01</span>
+          <div>
+            <h3>TLS 1.3 + WebSocket</h3>
+            <p>TCP/443 неотличим от обычного HTTPS: валидный Let's Encrypt сертификат и decoy-сайт «Kestrel Metrics» для активных зондов.</p>
+          </div>
+        </article>
+        <article class="minimal-item">
+          <span class="num">02</span>
+          <div>
+            <h3>DTLS-SRTP media</h3>
+            <p>UDP/443 как WebRTC-голос: DTLS 1.2, SRTP_AEAD_AES_128_GCM, RTP-заголовки, STUN-ответы и шейпинг медиа-пакетов.</p>
+          </div>
+        </article>
+        <article class="minimal-item">
+          <span class="num">03</span>
+          <div>
+            <h3>Быстрый и живучий</h3>
+            <p>FEC 4+1 для L3, 0-RTT resume сессий, автоматическое переподключение и failover между серверами, keepalive для NAT.</p>
+          </div>
+        </article>
+        <article class="minimal-item">
+          <span class="num">04</span>
+          <div>
+            <h3>Клиенты как часы</h3>
+            <p>Минималистичные Android и macOS клиенты. Один ключ <code>ATP1-…</code> может содержать несколько серверов: «Авто» по лучшему пингу или ручной выбор.</p>
+          </div>
+        </article>
       </div>
     </div>
   </section>

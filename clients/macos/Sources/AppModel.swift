@@ -53,6 +53,10 @@ final class AppModel: ObservableObject {
             return servers[0].name
         }
         if !isAutoSelection {
+            if status.state == "connected", let current = status.server,
+               !current.isEmpty, current != serverSelection {
+                return "\(serverSelection) → \(current)"
+            }
             return serverSelection
         }
         if let current = status.server, !current.isEmpty {

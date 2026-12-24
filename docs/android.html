@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Allotrope для Android — скачать APK</title>
+<meta name="description" content="Скачать Allotrope для Android: VpnService-клиент, виджет 1×1, честный пинг, несколько серверов и автоматический failover. Последняя версия с GitHub.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Установка сервера</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="platform-hero">
+    <div class="wrap">
+      <div class="platform-copy">
+        <div class="platform-tag">Android · APK</div>
+        <h1>Allotrope<br>для <span class="grad">Android</span></h1>
+        <p class="lead">Один переключатель, честный пинг по нажатию и виджет 1×1. VPN, который не мешает и сам возвращается на связь.</p>
+        <div class="dl-row">
+          <a class="dl-btn" href="https://github.com/elcrazycol/Allotrope/releases/latest/download/allotrope-android.apk">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 21h14"/></svg>
+            Скачать APK
+          </a>
+          <a class="dl-btn secondary" href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Все релизы ↗</a>
+        </div>
+        <div class="dl-meta">
+          <span><b>Android 8.0+</b></span><i></i>
+          <span><b>arm64-v8a</b></span><i></i>
+          <span><b data-release-version>последняя версия</b> · GitHub Releases</span>
+        </div>
+      </div>
+
+      <div class="platform-visual">
+        <div class="platform-glow"></div>
+        <div class="phone-stack">
+          <span class="spec-chip chip-a">TLS 1.3 + WS</span>
+          <span class="spec-chip chip-b">DTLS-SRTP</span>
+          <span class="spec-chip chip-c">FEC 4+1</span>
+          <span class="spec-chip chip-d">auto-failover</span>
+          <div class="phone-frame back"><img src="img/phone-main-multi.png" alt="Выбор сервера в Android-клиенте"></div>
+          <div class="phone-frame primary"><img src="img/phone-connected.png" alt="Android-клиент Allotrope: подключено"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="platform-section">
+    <div class="wrap narrow">
+      <h2>Что внутри</h2>
+      <div class="minimal-grid">
+        <article class="minimal-item">
+          <span class="num">01</span>
+          <div>
+            <h3>Один переключатель</h3>
+            <p>Главный экран — только статус, сервер и переключатель. Никаких лишних экранов и фоновых пингов.</p>
+          </div>
+        </article>
+        <article class="minimal-item">
+          <span class="num">02</span>
+          <div>
+            <h3>Честный пинг</h3>
+            <p>Шифрованный ATP PING/PONG через сам туннель по нажатию на «Пинг — нажми».</p>
+          </div>
+        </article>
+        <article class="minimal-item">
+          <span class="num">03</span>
+          <div>
+            <h3>Автоматический failover</h3>
+            <p>При обрыве связи клиент сам переподключается, а если сервер недоступен — переходит на следующий из подписки.</p>
+          </div>
+        </article>
+        <article class="minimal-item">
+          <span class="num">04</span>
+          <div>
+            <h3>Виджет 1×1</h3>
+            <p>Серый логотип — выключено, цветной — подключено. Тап по виджету сразу управляет VPN без открытия приложения.</p>
+          </div>
+        </article>
+      </div>
+
+      <h2 style="margin-top:44px">Установка</h2>
+      <div class="steps">
+        <div class="step">
+          <h3>Скачайте APK</h3>
+          <p>Кнопка выше всегда ведёт на самый свежий файл <code>allotrope-android.apk</code> из GitHub Releases. Откройте его на телефоне и разрешите установку из неизвестных источников.</p>
+          <div class="code-wrap"><pre><code>adb install -r allotrope-android.apk</code></pre></div>
+        </div>
+        <div class="step">
+          <h3>Вставьте ключ подписки</h3>
+          <p>Скопируйте ключ <code>ATP1-…</code> и вставьте в поле на экране настройки. Протокол можно оставить «Как в ключе» или выбрать TLS / Media.</p>
+        </div>
+        <div class="step">
+          <h3>Подключитесь</h3>
+          <p>Нажмите на большой переключатель. Android один раз спросит разрешение на VPN — нажмите «OK». Сервер над переключателем открывает список и «Авто».</p>
+        </div>
+        <div class="step">
+          <h3>Добавьте виджет</h3>
+          <p>Долгое нажатие на рабочий стол → «Виджеты» → Allotrope → перетащите квадрат 1×1. Тап по нему включает и выключает VPN мгновенно.</p>
+        </div>
+      </div>
+
+      <h2 style="margin-top:44px">Экраны</h2>
+      <div class="phone-grid">
+        <figure class="figure"><img src="img/phone-setup.png" alt="Экран ключа подписки"><figcaption>Ключ подписки</figcaption></figure>
+        <figure class="figure"><img src="img/phone-main.png" alt="Главный экран"><figcaption>Отключено</figcaption></figure>
+        <figure class="figure"><img src="img/phone-connected.png" alt="Подключено"><figcaption>Подключено · пинг</figcaption></figure>
+        <figure class="figure"><img src="img/phone-server-picker.png" alt="Выбор сервера"><figcaption>Выбор сервера</figcaption></figure>
+      </div>
+
+      <div class="figure-row" style="margin-top:24px">
+        <figure class="figure"><img src="img/widget-off.png" alt="Виджет выключен"><figcaption>Виджет выключен — серый логотип</figcaption></figure>
+        <figure class="figure"><img src="img/widget-on.png" alt="Виджет включен"><figcaption>Виджет подключён — цветной логотип</figcaption></figure>
+      </div>
+
+      <div class="platform-footer-links">
+        <a class="btn btn-ghost" href="clients.html">← Все клиенты</a>
+        <a class="btn btn-ghost" href="macos.html">macOS-клиент →</a>
+        <a class="btn btn-ghost" href="server.html">Установка сервера →</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Установка</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js"></script>
+</body>
+</html>
