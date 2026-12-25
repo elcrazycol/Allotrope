@@ -219,7 +219,7 @@
   async function mockInvoke(cmd, args) {
     await sleep(20);
     if (cmd === "hostname") return "DESKTOP-DEMO";
-    if (cmd === "app_version") return "0.11.1";
+    if (cmd === "app_version") return "0.12.0";
     if (cmd === "install_helper") return null;
     if (cmd === "read_clipboard") return mock.key;
     if (cmd === "helper_call") return mockHelper(args.request);
@@ -232,7 +232,7 @@
     const base = () => {
       const out = {
         ok: true,
-        version: "0.11.1",
+        version: "0.12.0",
         name: "Allotrope",
         user: mock.meta.user,
         quota_bytes: mock.meta.quota,

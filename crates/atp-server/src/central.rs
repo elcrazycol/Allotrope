@@ -2,7 +2,7 @@
 //! global quota enforcement via effective per-server quotas and usage polling.
 
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -133,6 +133,7 @@ struct SyncUser {
 }
 
 pub struct CentralStore {
+    db_path: PathBuf,
     db: Mutex<Connection>,
     auth: Arc<AuthService>,
     sub_base_url: String,
@@ -266,10 +267,16 @@ impl CentralStore {
             .filter(|u| !u.is_empty())
             .unwrap_or(default_base);
         Ok(Arc::new(Self {
+            db_path: db_path.to_path_buf(),
             db: Mutex::new(conn),
             auth,
             sub_base_url,
         }))
+    }
+
+    /// Path of the central SQLite database.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     fn lock_db(&self) -> std::sync::MutexGuard<'_, Connection> {

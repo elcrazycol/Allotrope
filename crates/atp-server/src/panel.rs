@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::api::{ApiContext, ApiStore};
 use crate::central::CentralStore;
 use crate::users::{AuthService, PanelUser};
 
@@ -30,6 +31,7 @@ struct PanelState {
     auth: Arc<AuthService>,
     template: Profile,
     central: Option<Arc<CentralStore>>,
+    api: Arc<ApiContext>,
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -82,11 +84,24 @@ pub fn spawn_panel(
     ensure_tls_provider();
     let token = resolve_token(token, token_file)?;
     let listen = listen.to_string();
+    let backend_db = central
+        .as_ref()
+        .map(|c| c.db_path().to_path_buf())
+        .unwrap_or_else(|| auth.db_path().to_path_buf());
+    let api_store = ApiStore::new(&backend_db)?;
+    let api = Arc::new(ApiContext::new(
+        token.clone(),
+        auth.clone(),
+        template.clone(),
+        central.clone(),
+        api_store,
+    ));
     let state = Arc::new(PanelState {
         token,
         auth,
         template,
         central,
+        api,
     });
     tokio::spawn(async move {
         if let Err(e) = serve(&listen, state).await {
@@ -118,6 +133,7 @@ async fn serve(listen: &str, state: Arc<PanelState>) -> Result<()> {
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     headers: std::collections::HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -146,7 +162,10 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Htt
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("/").to_string();
-    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_path, String::new()),
+    };
     let mut headers = std::collections::HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -179,6 +198,7 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Htt
     Ok(Some(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     }))
@@ -196,8 +216,12 @@ async fn write_response<S: AsyncWrite + Unpin>(
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         _ => "OK",
     };
@@ -274,6 +298,20 @@ fn user_json(state: &PanelState, mut user: PanelUser) -> Value {
     serde_json::to_value(&user).unwrap_or(Value::Null)
 }
 
+async fn handle_api_v1(api: &ApiContext, req: &HttpRequest) -> (u16, Value) {
+    let auth = match crate::api::authenticate(api, &req.headers) {
+        Ok(auth) => auth,
+        Err(e) => {
+            return (e.status, json!({"ok": false, "error": e.message}));
+        }
+    };
+    let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    match crate::api::route(api, &auth, &req.method, &segments, &req.query, &req.body).await {
+        Ok(result) => result,
+        Err(e) => (e.status, json!({"ok": false, "error": e.message})),
+    }
+}
+
 async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     state: Arc<PanelState>,
@@ -289,6 +327,10 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
             PANEL_HTML.as_bytes(),
         )
         .await;
+    }
+    if req.path == "/api/v1" || req.path.starts_with("/api/v1/") {
+        let (status, value) = handle_api_v1(&state.api, &req).await;
+        return write_json(&mut stream, status, value).await;
     }
     if !req.path.starts_with("/api/") {
         return write_json(&mut stream, 404, json!({"ok": false, "error": "not found"})).await;

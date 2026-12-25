@@ -107,6 +107,7 @@ pub struct PanelUser {
 }
 
 pub struct AuthService {
+    db_path: std::path::PathBuf,
     seed: [u8; 32],
     carrier: String,
     tun_local: Ipv4Addr,
@@ -197,6 +198,7 @@ impl AuthService {
         conn.execute("DELETE FROM leases WHERE carrier = ?1", params![carrier])?;
         let octets = tun_local.octets();
         Ok(Self {
+            db_path: db_path.to_path_buf(),
             seed,
             carrier: carrier.to_string(),
             tun_local,
@@ -213,6 +215,11 @@ impl AuthService {
 
     pub fn carrier(&self) -> &str {
         &self.carrier
+    }
+
+    /// Path of the SQLite database backing this auth service.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     /// Generate a per-key token bound to `key_id` and `user_id` using the

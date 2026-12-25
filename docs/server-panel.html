@@ -214,6 +214,8 @@ systemctl is-active atp-tls atp-media</code></pre></div>
 sudo systemctl restart atp-tls</code></pre></div>
     <p>Смена токена агента требует обновить его на удалённом сервере и заново добавить/обновить сервер в центральной панели (проще менять парой). Не открывайте порт 8088 наружу и ограничьте 8443 IP центрального сервера в cloud firewall.</p>
 
+    <div class="note green"><b>Боты и продажа подписок:</b> в панели есть раздел <b>Тарифы</b> и <b>API</b> с токенами и правами. Через REST API v1 можно создавать и продлевать подписки по тарифам, проверять срок/трафик и отдавать клиенту ссылку подписки или ключ — подробности и пример Telegram-бота в <a href="server-api.html">документации API</a>.</div>
+
     <p style="margin-top:34px"><a class="btn btn-primary" href="server-extras.html">Дальше: обслуживание, безопасность и аддоны →</a> <a class="btn btn-ghost" href="server-install.html">← Установка сервера</a></p>
   </article>
 </div>

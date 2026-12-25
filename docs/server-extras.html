@@ -69,7 +69,7 @@
         </ul>
       </div>
     </div>
-    <div class="note"><b>Windows:</b> нативного клиента пока нет — он в разработке на Wintun. Сервер, подписки и протокол уже готовы; следите за <a href="windows.html">страницей Windows</a> и Releases.</div>
+    <div class="note"><b>Windows:</b> нативный клиент на Wintun готов — установщик, portable ZIP и инструкция на <a href="windows.html">странице Windows</a>.</div>
     <div class="note green"><b>Быстрая проверка туннеля:</b> после подключения откройте <code>https://ifconfig.me</code> — должен показать IP вашего VPS. Пинг по нажатию на «Пинг — нажми» (Android) или строка пинга в поповере (macOS) показывает RTT до активного сервера.</div>
 
     <h2 id="updates">Обновления</h2>
@@ -154,21 +154,22 @@ curl -sS --max-time 8 'https://status.example.com/sub/...' | \
     </ul>
 
     <h2 id="addons">Аддоны, API и проекты сообщества</h2>
-    <p>Allotrope — открытый проект с локальным HTTP API и CLI. Поверх него можно строить свои интеграции, панели, ботов и клиенты; официального маркетплейса аддонов пока нет, но направление открытое.</p>
+    <p>Allotrope — открытый проект с версионированным API панели, тарифами и CLI. Поверх него можно строить Telegram-ботов, платёжные сценарии, панели и клиенты. Полный справочник по токенам, тарифам и подпискам — на отдельной странице <a href="server-api.html">API панели v1 →</a>.</p>
     <h3>Что уже доступно для автоматизации</h3>
     <table>
       <thead><tr><th>Интерфейс</th><th>Где</th><th>Что можно делать</th></tr></thead>
       <tbody>
-        <tr><td><b>Panel API</b></td><td><code>http://127.0.0.1:8088/api/…</code>, bearer <code>panel.token</code>, доступ через SSH-туннель или локально на сервере</td><td><code>GET /api/state</code> — пользователи, серверы, usage, устройства, ссылки подписок; <code>POST /api/users</code>, <code>/api/users/:id/update|kick|reset-usage|rekey|devices/:lease/kick</code>; <code>POST/DELETE /api/servers…</code>; <code>POST /api/qr</code>.</td></tr>
+        <tr><td><b>Panel API v1</b></td><td><code>http://127.0.0.1:8088/api/v1/…</code>, токены <code>atp_…</code> с правами <code>users:*</code>/<code>plans:*</code> (или мастер-токен)</td><td>Тарифы <code>/plans</code>, подписки <code>/subscriptions</code> с <code>external_id</code>, продление <code>/renew</code>, <code>/reset-traffic</code>, <code>/kick</code>, <code>/rekey</code>, устройства, метаданные. Полный гайд и пример бота: <a href="server-api.html">server-api.html</a>.</td></tr>
+        <tr><td><b>Внутренний Panel API</b></td><td><code>/api/…</code>, bearer <code>panel.token</code> (используется самой панелью)</td><td><code>GET /api/state</code>; <code>POST /api/users</code>, <code>/api/users/:id/update|kick|reset-usage|rekey|devices/:lease/kick</code>; <code>POST/DELETE /api/servers…</code>; <code>POST /api/qr</code>.</td></tr>
         <tr><td><b>Agent API</b></td><td><code>https://домен:8443/agent/…</code>, bearer <code>agent.token</code></td><td>Центральная панель использует его для синхронизации: <code>/agent/info</code>, <code>/agent/users/upsert|kick|reset-usage|delete</code>, <code>/agent/usage</code>, <code>/agent/leases/kick</code>. Можно писать свои контроллеры.</td></tr>
         <tr><td><b>Subscription endpoint</b></td><td><code>GET https://домен/sub/&lt;токен&gt;</code></td><td>JSON с ключом, серверами, usage, лимитом, сроком и статусом. Подходит для собственных клиентов и интеграций.</td></tr>
         <tr><td><b>CLI <code>atp</code></b></td><td>На сервере и в релизах</td><td><code>profile-key</code>, <code>profile-merge</code>, <code>panel-init</code>, <code>certgen</code>, <code>ping</code>, <code>echo</code>, <code>bench</code>, <code>socks</code>, <code>tun</code>, <code>helper</code>, <code>update</code>.</td></tr>
       </tbody>
     </table>
-    <div class="note yellow"><b>API внутренний и может меняться между версиями.</b> Не публикуйте 8088/8443 в интернет ради интеграций; запускайте ботов/скрипты на сервере или ходите через SSH-туннель. Токены не логируйте.</div>
+    <div class="note yellow"><b>Не публикуйте 8088/8443 в интернет без защиты.</b> Для внешнего бота ставьте HTTPS reverse proxy или ходите через SSH-туннель/VPN; выдавайте API-токены с минимальными правами и отзывайте при утечке. Внутренние маршруты <code>/api/…</code> без <code>v1</code> могут меняться, для интеграций используйте <code>/api/v1/…</code>.</div>
     <h3>Идеи для аддонов и проектов</h3>
     <ul>
-      <li><b>Telegram-бот / уведомления:</b> напоминания об окончании срока/квоты, алерты «сервер offline», «agent version отличается», «закончилось место на диске», сводка расхода по пользователям через <code>/api/state</code>.</li>
+      <li><b>Telegram-бот / уведомления:</b> продажа тарифов, выдача и продление подписок через <code>/api/v1/subscriptions</code>, напоминания об окончании срока (<code>expiring_before</code>), алерты «сервер offline» и сводка расхода. Готовый рецепт — в <a href="server-api.html#bot">документации API</a>.</li>
       <li><b>Дашборды и графики:</b> история usage/активных устройств по snapshot'ам <code>/api/state</code>, Prometheus-экспортер, простой status-page.</li>
       <li><b>Автовыдача и личный кабинет:</b> бот или мини-портал, который создаёт пользователя через Panel API, выдаёт ссылку подписки/QR и умеет перевыпускать/сбрасывать трафик.</li>
       <li><b>Бэкапы наружу:</b> rsync/restic копии <code>/var/backups/allotrope</code> в S3/другой сервер с шифрованием; проверка восстановления по расписанию.</li>

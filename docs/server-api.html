@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API панели v1 для ботов и интеграций — Allotrope</title>
+<meta name="description" content="REST API панели Allotrope v1: токены, тарифы, подписки, продление, срок действия, трафик, устройства. Готовые примеры для Telegram-бота.">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="stylesheet" href="wiki.css?v=11">
+</head>
+<body>
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="index.html"><img src="img/logo.png" alt="Allotrope logo"><span>Allotrope <small>ATP/1</small></span></a>
+    <nav class="nav">
+      <a href="index.html">Главная</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+      <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap docs-layout">
+  <aside class="sidebar">
+    <div class="title">API панели</div>
+    <a href="#start">Быстрый старт</a>
+    <a href="#auth">Токены и права</a>
+    <a href="#plans">Тарифы</a>
+    <a href="#subscriptions">Подписки</a>
+    <a href="#lifecycle">Продление и действия</a>
+    <a href="#bot">Telegram-бот</a>
+    <a href="#security">Безопасность</a>
+    <div class="sep"></div>
+    <a href="server-panel.html">← Панель и мультисервер</a>
+    <a href="server-extras.html">Обслуживание и безопасность →</a>
+  </aside>
+
+  <article class="article">
+    <h1>API панели v1</h1>
+    <p class="article-lead">REST API для Telegram-ботов, платёжных сценариев и любых интеграций: создать подписку по тарифу, проверить срок и трафик, продлить после оплаты, перевыпустить ключ, отключить устройства. Работает в центральной панели (все серверы сразу) и в локальной панели одного сервера.</p>
+
+    <h2 id="start">Быстрый старт</h2>
+    <div class="steps">
+      <div class="step">
+        <h3>Создайте API-токен в панели</h3>
+        <p>Откройте панель → <b>API</b> → <b>Токен</b>. Дайте имя (например, «Telegram-бот») и права: для продаж и продлений достаточно <code>users:read</code>, <code>users:write</code>, <code>plans:read</code>. Секрет вида <code>atp_…</code> показывается один раз — сохраните его в переменной окружения бота.</p>
+      </div>
+      <div class="step">
+        <h3>Создайте тарифы в панели</h3>
+        <p>Раздел <b>Тарифы</b> → <b>Тариф</b>: код для API (<code>month_100gb</code>), срок в днях, лимит трафика (пусто = без лимита), число одновременных устройств и цена для витрины бота. Тарифы можно менять и создавать через API с правом <code>plans:write</code>.</p>
+      </div>
+      <div class="step">
+        <h3>Вызовите API</h3>
+        <p>Панель слушает <code>127.0.0.1:8088</code>, поэтому бот на том же сервере ходит на <code>http://127.0.0.1:8088/api/v1</code> напрямую. Внешний бот — через HTTPS reverse proxy (Caddy/nginx) или SSH-туннель.</p>
+        <div class="code-wrap"><pre><code>curl -sS http://127.0.0.1:8088/api/v1/me \
+  -H "Authorization: Bearer atp_ВАШ_ТОКЕН"
+
+curl -sS http://127.0.0.1:8088/api/v1/plans \
+  -H "Authorization: Bearer atp_ВАШ_ТОКЕН"</code></pre></div>
+      </div>
+    </div>
+
+    <div class="note green"><b>Адрес в панели:</b> страница <b>API</b> показывает готовый базовый URL, пример curl и список токенов. Мастер-токен <code>panel.token</code> тоже принимается API как полный доступ, но для бота лучше отдельный отзываемый токен с минимальными правами.</div>
+
+    <h2 id="auth">Токены и права</h2>
+    <p>Заголовок <code>Authorization: Bearer atp_…</code> (или <code>X-API-Key: atp_…</code>). Секрет хранится в базе только как SHA-256, в панели виден лишь префикс. Отозванный токен сразу получает <code>401</code>.</p>
+    <table>
+      <thead><tr><th>Право</th><th>Что разрешает</th></tr></thead>
+      <tbody>
+        <tr><td><code>users:read</code></td><td>Список и просмотр подписок, поиск по внешнему ID, сроки, расход, устройства.</td></tr>
+        <tr><td><code>users:write</code></td><td>Создание, изменение, продление, перевыпуск, сброс трафика, кик и удаление подписок. Включает чтение.</td></tr>
+        <tr><td><code>plans:read</code></td><td>Просмотр включённых тарифов (витрина бота).</td></tr>
+        <tr><td><code>plans:write</code></td><td>Создание, изменение и удаление тарифов, включая выключенные. Включает чтение.</td></tr>
+      </tbody>
+    </table>
+    <p><code>GET /api/v1/me</code> возвращает имя токена, права и версию сервера — удобно для проверки при старте бота. Управление токенами (<code>GET/POST/DELETE /api/v1/api-tokens</code>) доступно только мастер-токену панели, не обычным API-токенам.</p>
+
+    <h2 id="plans">Тарифы</h2>
+    <p>Тариф — шаблон подписки: код, название, описание, срок, лимит трафика, количество устройств и справочная цена в копейках/центах. Оплату и валюту бот обрабатывает сам; сервер хранит цену и валюту для витрины.</p>
+    <table>
+      <thead><tr><th>Метод</th><th>Путь</th><th>Описание</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET</code></td><td><code>/api/v1/plans</code></td><td>Включённые тарифы. <code>?include_disabled=1</code> (нужно <code>plans:write</code>) — все.</td></tr>
+        <tr><td><code>GET</code></td><td><code>/api/v1/plans/{id_или_код}</code></td><td>Один тариф.</td></tr>
+        <tr><td><code>POST</code></td><td><code>/api/v1/plans</code></td><td>Создать (<code>plans:write</code>).</td></tr>
+        <tr><td><code>PATCH</code> / <code>PUT</code></td><td><code>/api/v1/plans/{id_или_код}</code></td><td>Изменить (<code>plans:write</code>). Смена кода обновит привязку у подписок.</td></tr>
+        <tr><td><code>DELETE</code></td><td><code>/api/v1/plans/{id_или_код}</code></td><td>Удалить (<code>plans:write</code>). Выданные подписки продолжат работать, но продлить по удалённому тарифу нельзя.</td></tr>
+      </tbody>
+    </table>
+    <div class="code-wrap"><pre><code>curl -sS http://127.0.0.1:8088/api/v1/plans \
+  -H "Authorization: Bearer atp_ВЛАДЕЛЕЦ_С_PLANS_WRITE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "code": "month_100gb",
+    "name": "Месяц 100 ГБ",
+    "description": "30 дней · 100 ГБ · 2 устройства",
+    "duration_days": 30,
+    "quota_bytes": 107374182400,
+    "max_devices": 2,
+    "price_cents": 19900,
+    "currency": "RUB",
+    "enabled": true
+  }'</code></pre></div>
+    <p>Поля: <code>code</code> (1–48 символов: <code>a-z0-9_-</code>), <code>name</code>, <code>description</code>, <code>duration_days</code> (1–3650), <code>quota_bytes</code> (целое &gt; 0 или <code>null</code> = без лимита), <code>max_devices</code> (1–1000), <code>price_cents</code> (≥ 0), <code>currency</code> (3–8 букв, например <code>RUB</code>), <code>enabled</code>, <code>sort_order</code>.</p>
+
+    <h2 id="subscriptions">Подписки</h2>
+    <p>Подписка — это пользователь панели: ключ <code>ATP1-…</code>, ссылка подписки <code>https://домен/sub/…</code>, лимит трафика, срок, устройства и метаданные интеграции (<code>external_id</code>, <code>metadata</code>). Поля <code>external_id</code> (например <code>tg:123456789</code>) уникально и позволяет боту быстро находить подписку, а <code>metadata</code> хранит произвольный JSON (заказ, username, заметки).</p>
+    <table>
+      <thead><tr><th>Метод</th><th>Путь</th><th>Описание</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET</code></td><td><code>/api/v1/subscriptions</code></td><td>Список с фильтрами и пагинацией.</td></tr>
+        <tr><td><code>POST</code></td><td><code>/api/v1/subscriptions</code></td><td>Создать подписку (вручную или по тарифу).</td></tr>
+        <tr><td><code>GET</code></td><td><code>/api/v1/subscriptions/{id}</code></td><td>Подробно: серверы, устройства, ключ, ссылка.</td></tr>
+        <tr><td><code>PATCH</code> / <code>PUT</code></td><td><code>/api/v1/subscriptions/{id}</code></td><td>Частично изменить: имя, лимит, срок, устройства, <code>enabled</code>, <code>external_id</code>, <code>metadata</code>.</td></tr>
+        <tr><td><code>DELETE</code></td><td><code>/api/v1/subscriptions/{id}</code></td><td>Удалить подписку и её ключи на всех серверах.</td></tr>
+      </tbody>
+    </table>
+    <p><b>Фильтры списка:</b> <code>query</code> (имя / ID / external_id), <code>external_id</code>, <code>status</code> (<code>active</code>, <code>expired</code>, <code>quota_exceeded</code>, <code>disabled</code>, <code>unavailable</code>), <code>plan</code>, <code>expiring_before</code> (Unix-время), <code>limit</code> (до 200, по умолчанию 50), <code>offset</code>. Ответ: <code>{"ok":true,"subscriptions":[...],"total":N,"limit":50,"offset":0}</code>.</p>
+    <div class="code-wrap"><pre><code>curl -sS http://127.0.0.1:8088/api/v1/subscriptions \
+  -H "Authorization: Bearer atp_ТОКЕН_БОТА" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Alice",
+    "external_id": "tg:123456789",
+    "plan": "month_100gb",
+    "metadata": {"telegram_username": "alice", "order_id": 777}
+  }'</code></pre></div>
+    <p>Ответ <code>201</code> содержит <code>subscription</code>: <code>id</code>, <code>status</code>, <code>subscription_url</code>, <code>key</code>, <code>expires_at</code>, <code>expires_in_seconds</code>, <code>used_bytes</code>, <code>quota_bytes</code>, <code>remaining_bytes</code>, <code>max_devices</code>, <code>active_devices</code>, <code>plan_code</code>, <code>plan</code>, <code>metadata</code>. Ключ и ссылка подписки — секреты: не логируйте их и отправляйте только владельцу.</p>
+    <div class="note"><b>Без тарифа:</b> можно передать <code>quota_bytes</code>, <code>max_devices</code> и <code>expires_at</code> (Unix-время) или <code>duration_days</code> напрямую. Явные поля переопределяют значения тарифа. Если <code>name</code> не указан, берётся <code>external_id</code>.</div>
+    <div class="note"><b>Локальная панель:</b> в режиме одного сервера без центральной БД API тоже работает, но <code>subscription_url</code> будет <code>null</code> — выдавайте пользователю статический <code>key</code> (<code>ATP1-…</code>). В центральной панели доступны и ссылка подписки, и ключ.</div>
+
+    <h2 id="lifecycle">Продление и действия</h2>
+    <table>
+      <thead><tr><th>Метод</th><th>Путь</th><th>Описание</th></tr></thead>
+      <tbody>
+        <tr><td><code>POST</code></td><td><code>/api/v1/subscriptions/{id}/renew</code></td><td>Продлить по тарифу (<code>{"plan":"month_100gb"}</code>) или на дни (<code>{"days":30}</code>).</td></tr>
+        <tr><td><code>POST</code></td><td><code>/api/v1/subscriptions/{id}/reset-traffic</code></td><td>Сбросить израсходованный трафик (на всех серверах).</td></tr>
+        <tr><td><code>POST</code></td><td><code>/api/v1/subscriptions/{id}/kick</code></td><td>Отключить все активные устройства пользователя.</td></tr>
+        <tr><td><code>POST</code></td><td><code>/api/v1/subscriptions/{id}/rekey</code></td><td>Перевыпустить ключ и ссылку подписки; старые перестают работать.</td></tr>
+        <tr><td><code>POST</code></td><td><code>/api/v1/subscriptions/{id}/devices/{lease}/kick</code></td><td>Отключить одно устройство (lease_id из <code>GET /subscriptions/{id}</code>).</td></tr>
+      </tbody>
+    </table>
+    <p><b>Продление:</b> новый срок считается от текущей даты окончания (или от «сейчас», если уже истекла); передайте <code>"start_from":"now"</code>, чтобы начать отсчёт заново. Если указан <code>plan</code>, лимит трафика и число устройств обновятся по тарифу, а привязка <code>plan_code</code> сохранится. По умолчанию <code>renew</code> сбрасывает израсходованный трафик (<code>"reset_traffic": false</code> отключает сброс) и не трогает активные сессии; <code>"reset_devices": true</code> отключит их. Выключенную подписку можно включить <code>"enabled": true</code>.</p>
+    <div class="code-wrap"><pre><code># после успешной оплаты
+curl -sS http://127.0.0.1:8088/api/v1/subscriptions/42/renew \
+  -H "Authorization: Bearer atp_ТОКЕН_БОТА" \
+  -H "Content-Type: application/json" \
+  -d '{"plan":"month_100gb"}'
+
+# кому скоро продлевать (напоминания)
+curl -sS "http://127.0.0.1:8088/api/v1/subscriptions?status=active&amp;expiring_before=1893456000" \
+  -H "Authorization: Bearer atp_ТОКЕН_БОТА"</code></pre></div>
+    <div class="note yellow"><b>Предупреждения (<code>warnings</code>):</b> в центральной панели операция применяется ко всем серверам. Если один из удалённых серверов недоступен, ответ всё равно <code>ok:true</code>, но в <code>warnings</code> придёт список ошибок синхронизации — бот может показать их или повторить позже.</div>
+    <p>Статусы: <code>active</code> — работает; <code>expired</code> — срок истёк (подключение отклоняется); <code>quota_exceeded</code> — исчерпан лимит; <code>disabled</code> — выключена вручную; <code>unavailable</code> — не удалось собрать ключ (например, нет серверов).</p>
+
+    <h2 id="bot">Telegram-бот: минимальный рецепт</h2>
+    <p>Бот сам принимает платежи и хранит заказ, а Allotrope отвечает за подписку. Пишите <code>external_id</code> как <code>tg:&lt;user_id&gt;</code> — так вы всегда найдёте подписку после оплаты.</p>
+    <div class="code-wrap"><pre><code>import os, requests
+
+API = "https://panel.example.com/api/v1"   # HTTPS reverse proxy или туннель к 127.0.0.1:8088
+TOKEN = os.environ["ATP_API_TOKEN"]
+H = {"Authorization": f"Bearer {TOKEN}"}
+
+def tariff_list():
+    return requests.get(f"{API}/plans", headers=H, timeout=15).json()["plans"]
+
+def find_subscription(tg_id: int):
+    r = requests.get(f"{API}/subscriptions", headers=H,
+                     params={"external_id": f"tg:{tg_id}"}, timeout=15).json()
+    return r["subscriptions"][0] if r["subscriptions"] else None
+
+def issue_subscription(tg_id: int, tg_username: str, plan_code: str):
+    r = requests.post(f"{API}/subscriptions", headers=H, json={
+        "name": tg_username or f"tg-{tg_id}",
+        "external_id": f"tg:{tg_id}",
+        "plan": plan_code,
+        "metadata": {"telegram_username": tg_username},
+    }, timeout=20).json()
+    if not r.get("ok"):
+        raise RuntimeError(r.get("error"))
+    return r["subscription"]   # subscription_url, key, expires_at, status
+
+def renew_subscription(sub_id: int, plan_code: str):
+    r = requests.post(f"{API}/subscriptions/{sub_id}/renew", headers=H,
+                      json={"plan": plan_code}, timeout=20).json()
+    if not r.get("ok"):
+        raise RuntimeError(r.get("error"))
+    return r["subscription"]
+
+# Ответ пользователю: ссылка подписки + ключ ATP1-… (не логируйте их)</code></pre></div>
+    <p>Для напоминаний раз в сутки запрашивайте <code>GET /subscriptions?status=active&amp;expiring_before=&lt;now + 3*86400&gt;</code> и отправляйте сообщение с кнопкой «Продлить». Для проверки статуса перед ответом пользователю хватает одного <code>GET /subscriptions?external_id=tg:…</code>.</p>
+
+    <h2 id="security">Безопасность и эксплуатация</h2>
+    <ul>
+      <li><b>Панель не смотрит в интернет:</b> она слушает <code>127.0.0.1:8088</code> по HTTP. Для внешнего бота поставьте reverse proxy с HTTPS (Caddy/nginx) на отдельном домене или ходите через SSH-туннель/VPN. Не открывайте <code>8088</code> наружу без TLS.</li>
+      <li><b>Минимальные права:</b> боту продаж обычно нужны только <code>users:read</code>, <code>users:write</code>, <code>plans:read</code>. <code>plans:write</code> давайте только админке/скрипту настройки тарифов.</li>
+      <li><b>Секреты:</b> токен API и ссылки подписки не пишите в логи и не публикуйте. При утечке отзовите токен в панели (он сразу перестанет работать) и перевыпустите подписку через <code>/rekey</code>.</li>
+      <li><b>Данные API</b> (токены, тарифы, <code>external_id</code>/<code>metadata</code>) лежат в той же SQLite-базе (<code>central.db</code> или <code>users.db</code>), что и пользователи, поэтому попадают в ежедневный бэкап <code>/var/backups/allotrope</code>.</li>
+      <li><b>Лимиты:</b> API рассчитан на трафик бота, а не на массовый публичный шлюз; добавьте rate limit на reverse proxy, если бот доступен из интернета.</li>
+    </ul>
+
+    <h2 id="errors">Ошибки и форматы</h2>
+    <p>Все ответы — JSON. Успех: <code>{"ok":true,...}</code>, ошибка: <code>{"ok":false,"error":"..."}</code> с HTTP-кодом: <code>400</code> — неверные поля/JSON, <code>401</code> — нет или отозван токен, <code>403</code> — не хватает права (<code>insufficient scope: … required</code>), <code>404</code> — подписка/тариф/токен не найден, <code>409</code> — конфликт (<code>external_id</code> или код тарифа уже занят). Для <code>PATCH</code> достаточно передать только меняемые поля; <code>null</code> в <code>quota_bytes</code>/<code>expires_at</code> снимает лимит/срок, в <code>external_id</code> — очищает привязку.</p>
+
+    <p style="margin-top:34px"><a class="btn btn-primary" href="server-panel.html">← Панель и мультисервер</a> <a class="btn btn-ghost" href="server.html">Все гайды сервера</a> <a class="btn btn-ghost" href="troubleshooting.html">Если что-то не работает →</a></p>
+  </article>
+</div>
+
+<footer>
+  <div class="inner">
+    <div>Allotrope (ATP/1) · открытый протокол для личного VPN</div>
+    <div class="links">
+      <a href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="server.html">Сервер</a>
+      <a href="clients.html">Клиенты</a>
+      <a href="compare.html">Сравнение</a>
+      <a href="troubleshooting.html">Помощь</a>
+    </div>
+  </div>
+</footer>
+<script src="wiki.js?v=11"></script>
+</body>
+</html>
