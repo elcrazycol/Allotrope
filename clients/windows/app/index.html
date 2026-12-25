@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Allotrope</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <img src="logo.png" alt="" class="brand-logo" draggable="false">
+      <span>Allotrope</span>
+    </div>
+    <div class="window-controls">
+      <button id="minBtn" class="win-btn" type="button" title="Свернуть" aria-label="Свернуть">
+        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6h7"/></svg>
+      </button>
+      <button id="closeBtn" class="win-btn win-btn-close" type="button" title="Скрыть в трей" aria-label="Скрыть в трей">
+        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="stage">
+    <section id="mainScreen" class="screen main-screen">
+      <button id="serverBtn" class="server-btn" type="button" aria-label="Выбрать сервер">
+        <span id="serverLabel">Авто</span><span class="caret">▾</span>
+      </button>
+
+      <button id="toggle" class="toggle" type="button" role="switch" aria-checked="false" aria-label="VPN">
+        <span class="toggle-thumb"></span>
+      </button>
+
+      <div id="statusText" class="status-text">Отключено</div>
+      <button id="pingBtn" class="ping-btn hidden" type="button">Пинг —</button>
+      <div id="infoView" class="info-line hidden"></div>
+      <div id="errorView" class="error-text hidden"></div>
+
+      <button id="settingsBtn" class="settings-btn" type="button">Настройки</button>
+    </section>
+
+    <section id="setupScreen" class="screen setup-screen hidden">
+      <div class="setup-scroll">
+        <div class="setup-column">
+          <label class="field-label" for="keyInput">Ключ или ссылка подписки</label>
+          <div class="key-row">
+            <input id="keyInput" class="key-input" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="ATP1-… или https://…/sub/…">
+            <button id="pasteBtn" class="icon-btn" type="button" aria-label="Вставить из буфера обмена" title="Вставить из буфера">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="4" width="11" height="16" rx="2"/><path d="M8 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h7"/></svg>
+            </button>
+          </div>
+
+          <div class="field-label spaced">Протокол</div>
+          <div id="protocolRow" class="segmented">
+            <button type="button" data-value="">Авто</button>
+            <button type="button" data-value="tls">TLS</button>
+            <button type="button" data-value="media">Media</button>
+          </div>
+
+          <div class="field-label spaced">Обновление подписки</div>
+          <div id="subIntervalRow" class="segmented">
+            <button type="button" data-value="3">3 ч</button>
+            <button type="button" data-value="6">6 ч</button>
+            <button type="button" data-value="12">12 ч</button>
+          </div>
+          <div id="subStatusView" class="sub-status"></div>
+
+          <div id="customSection" class="custom-section hidden">
+            <div class="field-label spaced">Главный экран</div>
+            <div class="switch-list">
+              <div class="switch-row" data-pref="showUser"><span>Имя пользователя</span><span class="mini-switch"><i></i></span></div>
+              <div class="switch-row" data-pref="showQuota"><span>Лимит трафика</span><span class="mini-switch"><i></i></span></div>
+              <div class="switch-row" data-pref="showExpires"><span>Срок действия</span><span class="mini-switch"><i></i></span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="setupError" class="error-text setup-error hidden"></div>
+      <div class="setup-actions">
+        <button id="cancelBtn" class="cancel-btn hidden" type="button">Отмена</button>
+        <button id="saveBtn" class="save-btn" type="button">Сохранить</button>
+      </div>
+    </section>
+
+    <div id="sheetRoot" class="sheet-root hidden">
+      <div id="sheetBackdrop" class="sheet-backdrop"></div>
+      <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="Выбор сервера">
+        <div class="sheet-header">
+          <div id="sheetTitle" class="sheet-title">Сервер</div>
+          <div class="sheet-actions">
+            <button id="refreshSubBtn" class="sheet-action hidden" type="button">Обновить</button>
+            <button id="pingAllBtn" class="sheet-action" type="button">Пропинговать все</button>
+          </div>
+        </div>
+        <div id="serverRows" class="server-rows"></div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </main>
+</div>
+<script src="main.js"></script>
+</body>
+</html>

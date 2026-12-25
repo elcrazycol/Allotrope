@@ -5,14 +5,18 @@
 //! unprivileged menu-bar app talks to it over a user-scoped Unix socket with
 //! one JSON request per connection.
 
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{watch, Mutex};
 
 use crate::client::{
@@ -76,6 +80,8 @@ impl SubscriptionMeta {
 struct Response {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
@@ -136,6 +142,7 @@ impl Shared {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Response {
             ok,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             error,
             name: Some(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             servers,
@@ -164,7 +171,25 @@ fn server_infos(profile: &Profile) -> Vec<ServerInfo> {
         .collect()
 }
 
-/// Run the privileged helper server on `socket_path`.
+fn shared_state() -> Arc<Shared> {
+    Arc::new(Shared {
+        status: Arc::new(ClientStatus::new()),
+        name: std::sync::Mutex::new(String::new()),
+        meta: std::sync::Mutex::new(SubscriptionMeta::default()),
+        session: Mutex::new(None),
+        session_gen: AtomicU64::new(0),
+    })
+}
+
+/// Entry point used by `atp helper`: on Windows `--service` attaches to the
+/// Service Control Manager; on Unix/foreground it runs the helper server.
+#[cfg(unix)]
+pub async fn run_helper_entry(socket_path: &str, _service: bool) -> Result<()> {
+    run_helper(socket_path).await
+}
+
+#[cfg(unix)]
+/// Run the privileged helper server on a Unix socket path.
 pub async fn run_helper(socket_path: &str) -> Result<()> {
     if let Some(parent) = Path::new(socket_path).parent() {
         std::fs::create_dir_all(parent)
@@ -173,19 +198,12 @@ pub async fn run_helper(socket_path: &str) -> Result<()> {
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("cannot bind helper socket {socket_path}"))?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666));
     }
 
-    let shared = Arc::new(Shared {
-        status: Arc::new(ClientStatus::new()),
-        name: std::sync::Mutex::new(String::new()),
-        meta: std::sync::Mutex::new(SubscriptionMeta::default()),
-        session: Mutex::new(None),
-        session_gen: AtomicU64::new(0),
-    });
+    let shared = shared_state();
     println!("allotrope helper listening on {socket_path}");
 
     loop {
@@ -199,8 +217,236 @@ pub async fn run_helper(socket_path: &str) -> Result<()> {
     }
 }
 
-async fn handle_connection(stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
+#[cfg(windows)]
+pub async fn run_helper_entry(pipe_name: &str, service: bool) -> Result<()> {
+    if service {
+        windows_service::run(pipe_name).await
+    } else {
+        let shared = shared_state();
+        println!("allotrope helper listening on {pipe_name}");
+        run_pipe_server(pipe_name, shared, None).await
+    }
+}
+
+#[cfg(windows)]
+fn create_pipe_instance(name: &str, first: bool) -> Result<NamedPipeServer> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    // Allow SYSTEM, Administrators and any authenticated local user to talk
+    // to the helper; the helper itself runs as LocalSystem.
+    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)\0"
+        .encode_utf16()
+        .collect();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(anyhow::Error::from(std::io::Error::last_os_error()))
+            .context("cannot build helper pipe security descriptor");
+    }
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options.pipe_mode(PipeMode::Byte);
+    if first {
+        options.first_pipe_instance(true);
+    }
+    let result = unsafe {
+        options.create_with_security_attributes_raw(
+            name,
+            &mut sa as *mut SECURITY_ATTRIBUTES as *mut c_void,
+        )
+    };
+    unsafe {
+        LocalFree(sd);
+    }
+    result.map_err(|e| anyhow::anyhow!("cannot bind helper pipe {name}: {e}"))
+}
+
+#[cfg(windows)]
+async fn run_pipe_server(
+    pipe_name: &str,
+    shared: Arc<Shared>,
+    stop: Option<Arc<tokio::sync::Notify>>,
+) -> Result<()> {
+    let mut server = create_pipe_instance(pipe_name, true)?;
+    loop {
+        let connected = match &stop {
+            Some(stop) => {
+                tokio::select! {
+                    _ = stop.notified() => break,
+                    res = server.connect() => res?,
+                }
+                true
+            }
+            None => {
+                server.connect().await?;
+                true
+            }
+        };
+        if !connected {
+            break;
+        }
+        let stream = server;
+        server = create_pipe_instance(pipe_name, false)?;
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_connection(stream, shared).await {
+                eprintln!("helper: connection error: {e:#}");
+            }
+        });
+    }
+    handle_disconnect(&shared).await;
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows_service {
+    use super::*;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::OnceLock;
+    use tokio::sync::Notify;
+    use windows_sys::core::PWSTR;
+    use windows_sys::Win32::System::Services::{
+        RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    };
+
+    static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static STOP: OnceLock<Arc<Notify>> = OnceLock::new();
+    static PIPE_NAME: OnceLock<String> = OnceLock::new();
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_status(state: u32, controls_accepted: u32, exit_code: u32) {
+        let handle = STATUS_HANDLE.load(Ordering::SeqCst);
+        if handle == 0 {
+            return;
+        }
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls_accepted,
+            dwWin32ExitCode: exit_code,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: 0,
+        };
+        unsafe {
+            SetServiceStatus(handle, &status);
+        }
+    }
+
+    unsafe extern "system" fn control_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut std::ffi::c_void,
+        _context: *mut std::ffi::c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP => {
+                set_status(SERVICE_STOP_PENDING, 0, 0);
+                if let Some(stop) = STOP.get() {
+                    stop.notify_waiters();
+                }
+                0
+            }
+            SERVICE_CONTROL_INTERROGATE => {
+                set_status(SERVICE_RUNNING, SERVICE_ACCEPT_STOP, 0);
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+        let pipe = PIPE_NAME
+            .get()
+            .cloned()
+            .unwrap_or_else(|| r"\\.\pipe\allotrope-helper".to_string());
+        let service_name = wide("AllotropeHelper");
+        let handle = RegisterServiceCtrlHandlerExW(
+            service_name.as_ptr(),
+            Some(control_handler),
+            std::ptr::null(),
+        );
+        if handle == 0 {
+            return;
+        }
+        STATUS_HANDLE.store(handle, Ordering::SeqCst);
+        set_status(SERVICE_START_PENDING, 0, 0);
+        let stop = Arc::new(Notify::new());
+        let _ = STOP.set(stop.clone());
+        set_status(SERVICE_RUNNING, SERVICE_ACCEPT_STOP, 0);
+
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("helper service: cannot start runtime: {e}");
+                    set_status(SERVICE_STOPPED, 0, 1064);
+                    return;
+                }
+            };
+            let result = runtime.block_on(async {
+                let shared = shared_state();
+                run_pipe_server(&pipe, shared, Some(stop)).await
+            });
+            if let Err(e) = &result {
+                eprintln!("helper service error: {e:#}");
+            }
+            set_status(SERVICE_STOPPED, 0, if result.is_ok() { 0 } else { 1064 });
+        });
+    }
+
+    pub async fn run(pipe_name: &str) -> Result<()> {
+        let _ = PIPE_NAME.set(pipe_name.to_string());
+        let service_name = wide("AllotropeHelper");
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: service_name.as_ptr() as PWSTR,
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: std::ptr::null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        let ok =
+            tokio::task::block_in_place(|| unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) });
+        if ok == 0 {
+            return Err(anyhow::Error::from(std::io::Error::last_os_error())).context(
+                "StartServiceCtrlDispatcherW failed (start via the Windows service manager)",
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn handle_connection<S>(stream: S, shared: Arc<Shared>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;

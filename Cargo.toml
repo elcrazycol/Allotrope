@@ -56,6 +56,14 @@ base64 = "0.22"
 jni = "0.21"
 rusqlite = { version = "0.32", features = ["bundled"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
 
 [profile.release]
 lto = "thin"

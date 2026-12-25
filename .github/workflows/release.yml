@@ -89,9 +89,39 @@ jobs:
           name: allotrope-android
           path: allotrope-android.apk
 
+  windows-x86_64:
+    # GitHub-hosted Windows runner: builds atp.exe, the Tauri app and NSIS installer.
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli@2
+
+      - name: Build Windows app, installer and portable ZIP
+        shell: pwsh
+        run: ./clients/windows/build.ps1
+
+      - name: Smoke test helper service
+        shell: pwsh
+        run: ./clients/windows/scripts/smoke-helper.ps1 -SourceDir ./clients/windows/src-tauri/resources
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Allotrope-Windows
+          path: |
+            clients/windows/dist/Allotrope-Windows-x64-setup.exe
+            clients/windows/dist/Allotrope-Windows-x64-setup.exe.sha256
+            clients/windows/dist/Allotrope-Windows-x64-portable.zip
+
   publish:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux-x86_64, macos-universal, android]
+    needs: [linux-x86_64, macos-universal, android, windows-x86_64]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -115,6 +145,12 @@ jobs:
           name: allotrope-android
           path: dist/android
 
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Allotrope-Windows
+          path: dist/windows
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -125,4 +161,7 @@ jobs:
             dist/macos/Allotrope-macOS.zip
             dist/macos/Allotrope-macOS.dmg.sha256
             dist/android/allotrope-android.apk
+            dist/windows/Allotrope-Windows-x64-setup.exe
+            dist/windows/Allotrope-Windows-x64-setup.exe.sha256
+            dist/windows/Allotrope-Windows-x64-portable.zip
             scripts/install.sh

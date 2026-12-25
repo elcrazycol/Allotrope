@@ -9,8 +9,13 @@ description = "Allotrope multiplexed ATP node, L3/TUN device helpers and exit ro
 anyhow.workspace = true
 atp-carriers.workspace = true
 atp-core.workspace = true
-libc.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

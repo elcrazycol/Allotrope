@@ -13,18 +13,30 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, Mutex};
 
+#[cfg(windows)]
+#[path = "tun_windows.rs"]
+mod windows_impl;
 use crate::node::{L3FecConfig, NodeHandle};
+#[cfg(windows)]
+pub use windows_impl::{
+    add_route, configure_interface, ensure_server_bypass, open_tun, remove_route, TunDevice,
+    TunReader, TunWriter,
+};
 
+#[cfg(unix)]
 const UTUN_HEADER_LEN: usize = 4;
 const PKT_BUF_LEN: usize = 65536;
 
+#[cfg(unix)]
 #[allow(dead_code)] // LinuxTun is constructed only on Linux builds
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TunKind {
@@ -32,6 +44,7 @@ enum TunKind {
     LinuxTun,
 }
 
+#[cfg(unix)]
 /// Convert a raw fd into a non-blocking `AsyncFd` shared by reader/writer.
 fn make_handle(fd: libc::c_int) -> io::Result<Arc<AsyncFd<OwnedFd>>> {
     unsafe {
@@ -54,6 +67,7 @@ fn make_handle(fd: libc::c_int) -> io::Result<Arc<AsyncFd<OwnedFd>>> {
     }
 }
 
+#[cfg(unix)]
 /// Opened TUN device (Unix). `split()` yields independent reader/writer halves.
 pub struct TunDevice {
     name: String,
@@ -61,18 +75,21 @@ pub struct TunDevice {
     kind: TunKind,
 }
 
+#[cfg(unix)]
 /// Reader half of a TUN device.
 pub struct TunReader {
     handle: Arc<AsyncFd<OwnedFd>>,
     kind: TunKind,
 }
 
+#[cfg(unix)]
 /// Writer half of a TUN device.
 pub struct TunWriter {
     handle: Arc<AsyncFd<OwnedFd>>,
     kind: TunKind,
 }
 
+#[cfg(unix)]
 impl TunDevice {
     /// Wrap an already-open raw-IP TUN descriptor (Android `VpnService` fd).
     /// The descriptor is duplicated, so the caller keeps ownership of `fd`.
@@ -108,6 +125,7 @@ impl TunDevice {
     }
 }
 
+#[cfg(unix)]
 impl TunReader {
     /// Read one IP packet (without any platform-specific framing).
     pub async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -171,6 +189,7 @@ impl TunReader {
     }
 }
 
+#[cfg(unix)]
 impl TunWriter {
     /// Write one IP packet (adds platform-specific framing when required).
     pub async fn write_packet(&mut self, packet: &[u8]) -> io::Result<()> {
@@ -213,6 +232,7 @@ impl TunWriter {
     }
 }
 
+#[cfg(unix)]
 /// Strip the 4-byte address-family header that macOS `utun` prepends to packets.
 fn utun_strip(raw: &[u8]) -> io::Result<&[u8]> {
     if raw.len() < UTUN_HEADER_LEN {
@@ -224,6 +244,7 @@ fn utun_strip(raw: &[u8]) -> io::Result<&[u8]> {
     Ok(&raw[UTUN_HEADER_LEN..])
 }
 
+#[cfg(unix)]
 /// Prepend the 4-byte address-family header expected by macOS `utun`.
 fn utun_wrap(packet: &[u8]) -> Vec<u8> {
     let family: u32 = match packet.first().map(|b| b >> 4) {
@@ -396,21 +417,14 @@ mod platform {
     }
 }
 
-/// Open the platform TUN device. Requires root / CAP_NET_ADMIN.
+/// Open the platform TUN device (macOS/Linux; Windows Wintun is re-exported
+/// from [`windows_impl`]). Requires root / administrator / CAP_NET_ADMIN.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn open_tun() -> io::Result<TunDevice> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        platform::open_tun()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TUN is implemented for macOS and Linux; Windows Wintun and Android VpnService are next",
-        ))
-    }
+    platform::open_tun()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_command(program: &str, args: &[String]) -> io::Result<String> {
     let output = std::process::Command::new(program)
         .args(args)
@@ -550,21 +564,8 @@ pub fn configure_interface(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn configure_interface(
-    _name: &str,
-    _local: Ipv4Addr,
-    _peer: Option<Ipv4Addr>,
-    _netmask: &str,
-    _mtu: u16,
-) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "interface configuration is not implemented on this platform yet",
-    ))
-}
-
 /// Add a route for `cidr` via the TUN interface.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn add_route(name: &str, cidr: &str) -> io::Result<()> {
     let (network, mask, prefix) = parse_cidr(cidr)?;
     #[cfg(target_os = "macos")]
@@ -611,14 +612,6 @@ pub fn add_route(name: &str, cidr: &str) -> io::Result<()> {
             ],
         )?;
         Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (name, prefix);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "routes are not implemented on this platform yet",
-        ))
     }
 }
 
@@ -814,15 +807,8 @@ pub fn ensure_server_bypass(server_ip: Ipv4Addr) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn ensure_server_bypass(_server_ip: Ipv4Addr) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "server bypass route is not implemented on this platform yet",
-    ))
-}
-
 /// Remove a route previously added by [`add_route`] (best effort cleanup).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn remove_route(name: &str, cidr: &str) -> io::Result<()> {
     let (network, mask, prefix) = parse_cidr(cidr)?;
     #[cfg(target_os = "macos")]
@@ -869,14 +855,6 @@ pub fn remove_route(name: &str, cidr: &str) -> io::Result<()> {
             ],
         )?;
         Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (name, prefix);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "routes are not implemented on this platform yet",
-        ))
     }
 }
 
@@ -1062,6 +1040,7 @@ mod tests {
         assert!(netmask_to_prefix("255.0.255.0").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn utun_framing_roundtrip() {
         let mut v4 = vec![0x45u8; 20];

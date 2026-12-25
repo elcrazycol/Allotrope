@@ -19,5 +19,8 @@ webpki-roots.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true

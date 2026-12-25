@@ -13,3 +13,12 @@ Cargo.lock.bak
 /clients/android/app/build/
 /clients/android/local.properties
 /clients/android/app/src/main/jniLibs/
+
+# windows client
+/clients/windows/src-tauri/target/
+/clients/windows/src-tauri/gen/
+/clients/windows/src-tauri/resources/atp.exe
+/clients/windows/src-tauri/resources/wintun.dll
+/clients/windows/src-tauri/resources/wintun-LICENSE.txt
+/clients/windows/build/
+/clients/windows/dist/

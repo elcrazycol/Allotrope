@@ -166,9 +166,12 @@ struct PanelInitArgs {
 
 #[derive(Args, Debug)]
 struct HelperArgs {
-    /// Unix socket path the menu-bar app connects to.
+    /// Socket (Unix) or named pipe (Windows) the desktop app connects to.
     #[arg(long)]
     socket: String,
+    /// Run under the Windows Service Control Manager (installed service mode).
+    #[arg(long)]
+    service: bool,
 }
 
 #[derive(Args, Debug)]
@@ -737,7 +740,7 @@ async fn main() -> Result<()> {
         }
         Command::PanelInit(args) => run_panel_init(args),
         Command::Update => run_update(),
-        Command::Helper(args) => helper::run_helper(&args.socket).await,
+        Command::Helper(args) => helper::run_helper_entry(&args.socket, args.service).await,
     }
 }
 

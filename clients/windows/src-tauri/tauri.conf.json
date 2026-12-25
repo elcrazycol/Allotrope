@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Allotrope",
+  "version": "0.10.3",
+  "identifier": "wtfchan.allotrope.windows",
+  "build": {
+    "frontendDist": "../app"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Allotrope",
+        "width": 420,
+        "height": 700,
+        "minWidth": 420,
+        "minHeight": 700,
+        "maxWidth": 420,
+        "maxHeight": 700,
+        "resizable": false,
+        "decorations": false,
+        "transparent": false,
+        "center": true,
+        "visible": true,
+        "backgroundColor": "#0B0F14"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "resources/atp.exe": "atp.exe",
+      "resources/wintun.dll": "wintun.dll",
+      "resources/wintun-LICENSE.txt": "wintun-LICENSE.txt",
+      "resources/install-helper.ps1": "install-helper.ps1"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["Russian", "English"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}
