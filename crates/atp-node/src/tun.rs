@@ -858,6 +858,54 @@ pub fn remove_route(name: &str, cidr: &str) -> io::Result<()> {
     }
 }
 
+/// Fallback TUN open for platforms without a native backend yet (e.g. the
+/// Android build links the shared library for its VpnService fd path only).
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn open_tun() -> io::Result<TunDevice> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TUN is not implemented on this platform",
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn configure_interface(
+    _name: &str,
+    _local: Ipv4Addr,
+    _peer: Option<Ipv4Addr>,
+    _netmask: &str,
+    _mtu: u16,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "interface configuration is not implemented on this platform yet",
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn add_route(_name: &str, _cidr: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "routes are not implemented on this platform yet",
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn ensure_server_bypass(_server_ip: Ipv4Addr) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "server bypass route is not implemented on this platform yet",
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn remove_route(_name: &str, _cidr: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "routes are not implemented on this platform yet",
+    ))
+}
+
 /// Extract the IPv4 source address from a raw IP packet.
 pub fn ipv4_src(packet: &[u8]) -> Option<Ipv4Addr> {
     if packet.len() < 20 || (packet[0] >> 4) != 4 {

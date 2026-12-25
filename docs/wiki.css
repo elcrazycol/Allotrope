@@ -289,6 +289,9 @@ footer a:hover { color: var(--text); }
 .win-stage-body .win-toggle { width: 84px; height: 44px; }
 .win-stage-body .win-toggle::after { top: 6px; left: 6px; width: 30px; height: 30px; }
 .win-stage-body .label { color: var(--muted); font: 11.5px var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+.win-shot-card { max-width: 350px; background: transparent; border: none; box-shadow: none; overflow: visible; }
+.win-shot { display: block; width: 100%; height: auto; border-radius: 16px; border: 1px solid var(--border); box-shadow: 0 38px 95px rgba(0, 0, 0, .62); }
+.os-card.windows .os-art img { width: 100%; max-width: 190px; border-radius: 16px; border: 1px solid var(--border); box-shadow: 0 22px 50px rgba(0, 0, 0, .5); display: block; margin: 0 auto; }
 
 .platform-section { padding: 32px 0 24px; }
 .platform-section .wrap.narrow { max-width: 980px; }

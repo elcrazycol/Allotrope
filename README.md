@@ -87,7 +87,7 @@ ssh -L 8088:127.0.0.1:8088 root@your-server
 | **M2** TLS/WS-носитель + decoy + SOCKS5 | ✅ PoC: TLS 1.3 + WebSocket, decoy-сайт «Kestrel Metrics», dev-PKI (`certgen`), SOCKS5 CONNECT-прокси через exit, `ping`/`echo`/`bench` поверх TLS |
 | **M3** Медиа-носитель DTLS-SRTP | ✅ PoC: DTLS 1.2 + SRTP (AEAD_AES_128_GCM), RTP-обёртка, STUN Binding Success (decoy ICE), `--carrier media` для `ping`/`echo`/`bench`/`socks`, шейпинг `--media-profile plain|voice|video` |
 | **M4** Мульти-серверы, auto-select, миграция | 🟡 несколько серверов в одном ключе `ATP1-…`: выбор сервера и «Авто» по лучшему пингу в Android/macOS, пинг всех серверов, `atp profile-merge`, автоматический failover при недоступности активного сервера; пул серверов/карта сети — дальше |
-| **M5** TUN-клиенты Windows/macOS/Android | 🟡 macOS menu-bar клиент и Android VpnService-клиент готовы (`clients/macos`, `clients/android`), L3 data plane + FEC, `atp tun`, авто-выбор и переключение TLS ↔ Media; остался Windows Wintun |
+| **M5** TUN-клиенты Windows/macOS/Android | ✅ Готовы: Windows (`clients/windows`, Tauri + Wintun + служба `AllotropeHelper`), macOS (`clients/macos`, menu bar + helper) и Android (`clients/android`, `VpnService` + виджет), L3 data plane + FEC, `atp tun`, авто-выбор и переключение TLS ↔ Media |
 | **M6** QUIC/CDN/survival | ⏳ |
 
 ### M2: что именно сделано (и чего пока нет)
@@ -143,7 +143,7 @@ ssh -L 8088:127.0.0.1:8088 root@your-server
 - **`atp profile-key`**: генерация компактного ключа подписки; формат и клиенты описаны в `clients/README.md`.
 
 Ограничения M5-части:
-- **Windows Wintun ещё не реализован** (следующий шаг); `atp tun` на Windows вернёт понятную ошибку.
+- **Kill switch на уровне брандмауэра** и **подпись/нотаризация** релизов пока не реализованы; Windows-клиент ставит службу-помощник через UAC, маршруты/DNS/IPv6-перехват поднимает через Wintun (`clients/windows/README.md`).
 - Только IPv4 (IPv6-трафик отбрасывается/блокируется, чтобы не утекал мимо туннеля; dual-stack — позже).
 - Forwarding/NAT на exit-хосте включаются вручную (см. ниже); маршруты, добавленные `atp tun`/helper'ом, удаляются при выходе.
 - FEC L3 работает только для `DATA_DGRAM`-потока; доп. дублирование критичных игровых пакетов (dual-path/dup) и адаптивный выбор K+R по потерям — позже.
@@ -302,5 +302,5 @@ docs/
 ## Дальше
 
 - **Полировка (следующее):** адаптивный FEC/dup по потерям, 20-мс каденция и комфорт-шум медиа-профиля, IPv6/dual-stack, авто-DNS, CLI-интеграция 0-RTT early data, персистентный anti-replay тикетов.
-- **M5b:** Windows Wintun + kill switch, адаптивный FEC.
+- **M5b:** Windows kill switch, адаптивный FEC.
 - **M4:** пул серверов, карта сети, dual-path/multi-carrier migration (автовыбор и failover уже работают).
