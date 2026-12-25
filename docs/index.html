@@ -6,7 +6,7 @@
 <title>Allotrope — личный VPN-сервер за одну команду</title>
 <meta name="description" content="Allotrope (ATP/1) — открытый self-hosted VPN для жёстких блокировок: установка сервера одной командой, встроенная панель с живыми подписками и агентами, клиенты для Windows, macOS и Android, TLS/WS + DTLS-SRTP.">
 <link rel="icon" type="image/png" href="img/favicon.png">
-<link rel="stylesheet" href="wiki.css">
+<link rel="stylesheet" href="wiki.css?v=11">
 </head>
 <body>
 <header class="site-header">
@@ -32,11 +32,107 @@
         <p class="lead">Allotrope — устойчивый к DPI туннель для жёстких блокировок. Один VPS, встроенная панель с живыми подписками и ноль ручной настройки: TLS/WS под видом обычного HTTPS и DTLS-SRTP под видом WebRTC-медиа.</p>
         <div class="actions">
           <a class="btn btn-primary" href="server.html">Установить сервер →</a>
-          <a class="btn btn-ghost" href="clients.html">Клиенты для Windows / macOS / Android</a>
+          <a class="btn btn-ghost" href="clients.html">Клиенты</a>
         </div>
       </div>
-      <div class="hero-art">
-        <img src="img/terminal-install.svg" alt="Пример установки Allotrope одной командой">
+      <div class="hero-art hero-stage" aria-label="Пример установки Allotrope одной командой">
+        <div class="terminal-card hero-terminal-card">
+          <div class="terminal-bar"><i></i><i></i><i></i><span>root@vps: ~ — allotrope installer</span></div>
+          <div class="hero-term-body">
+            <div class="term-line"><span class="t-prompt">root@vps:~#</span> curl -fsSL \</div>
+            <div class="term-line t-cont">  https://raw.githubusercontent.com/</div>
+            <div class="term-line t-cont">  elcrazycol/Allotrope/main/scripts/</div>
+            <div class="term-line t-cont">  install.sh | sudo bash</div>
+            <div class="term-line t-dim">&gt;&gt; Installing base packages (apt)...</div>
+            <div class="term-line"><span class="t-ok">ok</span>Base packages installed</div>
+            <div class="term-line t-dim">&gt;&gt; Downloading prebuilt binary...</div>
+            <div class="term-line"><span class="t-ok">ok</span>DNS: status.example.com → 203.0.113.42</div>
+            <div class="term-line t-dim">&gt;&gt; Requesting Let's Encrypt certificate...</div>
+            <div class="term-line"><span class="t-ok">ok</span>atp-nat · atp-media · atp-tls active</div>
+            <div class="term-line"><span class="t-ok">ok</span>Decoy HTTPS site responds on :443</div>
+            <div class="term-line t-ready">Allotrope server is ready!<span class="hero-caret" aria-hidden="true"></span></div>
+            <div class="term-meta-row"><span>Name</span><b>My Allotrope</b></div>
+            <div class="term-meta-row"><span>Address</span><b>status.example.com</b></div>
+            <div class="term-meta-row"><span>Carriers</span><b>TLS/WS TCP 443 + Media UDP 443</b></div>
+            <div class="term-key"><span>Subscription key · сохранён в /etc/allotrope/subscription.txt</span><code>ATP1-eyJ2IjoxLCJuYW1lIjoi…</code></div>
+          </div>
+        </div>
+        <span class="hero-chip one">TLS 1.3 + WS</span>
+        <span class="hero-chip two">DTLS-SRTP</span>
+        <span class="hero-chip three">FEC 4+1</span>
+        <span class="hero-chip four">0-RTT resume</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="home-clients">
+    <div class="wrap">
+      <div class="home-section-head">
+        <div>
+          <div class="section-kicker">clients · ATP/1</div>
+          <h2>Один ключ. Любой экран.</h2>
+        </div>
+        <a class="home-more" href="clients.html">Все клиенты <span>→</span></a>
+      </div>
+      <div class="home-picks-desktop">
+        <a class="home-pick android" href="android.html" aria-label="Allotrope для Android">
+          <div class="home-pick-stage">
+            <span class="home-pick-glow"></span>
+            <div class="home-pick-phone back"><img src="img/phone-server-picker.png" alt=""></div>
+            <div class="home-pick-phone front"><img src="img/phone-connected.png" alt="Android-клиент Allotrope"></div>
+          </div>
+          <div class="home-pick-name">Android</div>
+          <span class="home-pick-line"></span>
+        </a>
+        <a class="home-pick mac" href="macos.html" aria-label="Allotrope для macOS">
+          <div class="home-pick-stage">
+            <span class="home-pick-glow"></span>
+            <img class="home-pick-macsettings" src="img/mac-settings.png" alt="">
+            <img class="home-pick-macpop" src="img/mac-popover.png?v=2" alt="macOS-клиент Allotrope">
+          </div>
+          <div class="home-pick-name">macOS</div>
+          <span class="home-pick-line"></span>
+        </a>
+        <a class="home-pick windows" href="windows.html" aria-label="Allotrope для Windows">
+          <div class="home-pick-stage">
+            <span class="home-pick-glow"></span>
+            <img class="home-pick-win back" src="img/win-settings.png" alt="">
+            <img class="home-pick-win front" src="img/win-client.png" alt="Windows-клиент Allotrope">
+          </div>
+          <div class="home-pick-name">Windows</div>
+          <span class="home-pick-line"></span>
+        </a>
+      </div>
+
+      <div class="home-picks-mobile">
+        <div class="hm-stage" aria-label="Клиенты Allotrope">
+          <a class="hm-slide android active" href="android.html" aria-label="Allotrope для Android">
+            <div class="home-pick-stage">
+              <span class="home-pick-glow"></span>
+              <div class="home-pick-phone back"><img src="img/phone-server-picker.png" alt=""></div>
+              <div class="home-pick-phone front"><img src="img/phone-connected.png" alt="Android-клиент Allotrope"></div>
+            </div>
+          </a>
+          <a class="hm-slide mac" href="macos.html" aria-label="Allotrope для macOS">
+            <div class="home-pick-stage">
+              <span class="home-pick-glow"></span>
+              <img class="home-pick-macsettings" src="img/mac-settings.png" alt="">
+              <img class="home-pick-macpop" src="img/mac-popover.png?v=2" alt="macOS-клиент Allotrope">
+              </div>
+          </a>
+          <a class="hm-slide windows" href="windows.html" aria-label="Allotrope для Windows">
+            <div class="home-pick-stage">
+              <span class="home-pick-glow"></span>
+              <img class="home-pick-win back" src="img/win-settings.png" alt="">
+              <img class="home-pick-win front" src="img/win-client.png" alt="Windows-клиент Allotrope">
+            </div>
+          </a>
+        </div>
+        <div class="hm-tabs" role="tablist" aria-label="Платформа">
+          <button class="hm-tab active" type="button" role="tab" aria-selected="true">Android</button>
+          <button class="hm-tab" type="button" role="tab" aria-selected="false">macOS</button>
+          <button class="hm-tab" type="button" role="tab" aria-selected="false">Windows</button>
+        </div>
       </div>
     </div>
   </section>
@@ -86,7 +182,11 @@
     <div class="wrap">
       <h2>Как это устроено</h2>
       <p class="sub">Один VPS = вход и выход. Клиент шифрует трафик в ATP-конверт и отправляет по выбранному носителю; сервер расшифровывает, выходит в интернет через NAT и возвращает ответы обратно в тот же туннель.</p>
-      <div class="arch"><img src="img/architecture.svg" alt="Схема Allotrope: клиент, VPS, интернет"></div>
+      <div class="arch">
+        <span class="arch-chip one">client → ATP envelope</span>
+        <span class="arch-chip two">VPS · ingress + exit</span>
+        <img src="img/architecture.svg" alt="Схема Allotrope: клиент, VPS, интернет">
+      </div>
     </div>
   </section>
 
@@ -99,6 +199,7 @@
         </div>
       </div>
       <div class="compare-teaser">
+        <span class="vs-badge" aria-hidden="true">VS</span>
         <div class="teaser-card allotrope">
           <div class="teaser-label">Allotrope · ATP/1</div>
           <h3>Личный VPN из коробки</h3>
@@ -210,6 +311,6 @@
     </div>
   </div>
 </footer>
-<script src="wiki.js"></script>
+<script src="wiki.js?v=11"></script>
 </body>
 </html>
