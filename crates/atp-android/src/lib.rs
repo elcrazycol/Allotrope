@@ -424,7 +424,7 @@ fn start_ping_all(key: &str, carrier: &str) -> Result<(), String> {
                     let carrier = carrier_override.clone();
                     set.spawn(async move {
                         let result = tokio::time::timeout(
-                            std::time::Duration::from_secs(7),
+                            std::time::Duration::from_secs(3),
                             probe_server_best_carrier(&server, carrier.as_deref()),
                         )
                         .await;

@@ -63,7 +63,7 @@ public class MainActivity extends Activity {
     private static final String PREF_SUB_STATUS = "sub_status";
     private static final String PREF_SUB_ERROR = "sub_error";
     private static final String PREF_SUB_LAST = "sub_last_refresh";
-    private static final String PREF_SUB_INTERVAL = "sub_interval_hours";
+    private static final String PREF_SUB_INTERVAL = "sub_interval_minutes";
     private static final String PREF_DEVICE_ID = "device_id";
 
     private static final int COLOR_BG = 0xFF0B0F14;
@@ -80,8 +80,8 @@ public class MainActivity extends Activity {
 
     private static final String[] PROTOCOL_LABELS = {"Авто", "TLS", "Media"};
     private static final String[] PROTOCOL_VALUES = {"", "tls", "media"};
-    private static final String[] SUB_INTERVAL_LABELS = {"3 ч", "6 ч", "12 ч"};
-    private static final int[] SUB_INTERVAL_VALUES = {3, 6, 12};
+    private static final String[] SUB_INTERVAL_LABELS = {"15 мин", "1 ч", "3 ч"};
+    private static final int[] SUB_INTERVAL_VALUES = {15, 60, 180};
 
     private SharedPreferences prefs;
     private Handler handler;
@@ -107,7 +107,7 @@ public class MainActivity extends Activity {
     private TextView cancelButton;
     private TextView saveButtonView;
     private TextView subStatusView;
-    private int subIntervalHours = 3;
+    private int subIntervalMinutes = 15;
 
     private String carrierChoice = "";
     private boolean editingSetup = false;
@@ -162,7 +162,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("atp", MODE_PRIVATE);
         handler = new Handler(Looper.getMainLooper());
         subscriptionUrl = prefs.getString(PREF_SUB_URL, "");
-        subIntervalHours = normalizeSubInterval(prefs.getInt(PREF_SUB_INTERVAL, 3));
+        subIntervalMinutes = normalizeSubInterval(prefs.getInt(PREF_SUB_INTERVAL, 15));
         String deviceName = prefs.getString(PREF_DEVICE_ID, "");
         if (deviceName == null || deviceName.trim().isEmpty()) {
             String model = Build.MODEL == null || Build.MODEL.trim().isEmpty()
@@ -462,7 +462,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 8));
 
         for (int i = 0; i < SUB_INTERVAL_LABELS.length; i++) {
-            final int hours = SUB_INTERVAL_VALUES[i];
+            final int minutes = SUB_INTERVAL_VALUES[i];
             TextView option = new TextView(this);
             option.setText(SUB_INTERVAL_LABELS[i]);
             option.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -472,7 +472,7 @@ public class MainActivity extends Activity {
             option.setFocusable(true);
             option.setOnClickListener(v -> {
                 v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                selectSubInterval(hours);
+                selectSubInterval(minutes);
             });
             LinearLayout.LayoutParams optionParams = new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -575,22 +575,22 @@ public class MainActivity extends Activity {
         }
     }
 
-    private int normalizeSubInterval(int hours) {
-        if (hours == 6) {
-            return 6;
+    private int normalizeSubInterval(int minutes) {
+        if (minutes == 60) {
+            return 60;
         }
-        if (hours == 12) {
-            return 12;
+        if (minutes == 180) {
+            return 180;
         }
-        return 3;
+        return 15;
     }
 
-    private void selectSubInterval(int hours) {
-        subIntervalHours = normalizeSubInterval(hours);
-        prefs.edit().putInt(PREF_SUB_INTERVAL, subIntervalHours).apply();
+    private void selectSubInterval(int minutes) {
+        subIntervalMinutes = normalizeSubInterval(minutes);
+        prefs.edit().putInt(PREF_SUB_INTERVAL, subIntervalMinutes).apply();
         for (int i = 0; i < subIntervalViews.length; i++) {
             TextView option = subIntervalViews[i];
-            boolean selected = SUB_INTERVAL_VALUES[i] == subIntervalHours;
+            boolean selected = SUB_INTERVAL_VALUES[i] == subIntervalMinutes;
             option.setTextColor(selected ? COLOR_TEXT : COLOR_SECONDARY);
             option.setTypeface(selected ? medium() : regular());
             if (selected) {
@@ -872,7 +872,7 @@ public class MainActivity extends Activity {
         keyInput.setText(input);
         keyInput.setSelection(0);
         selectProtocol(storedCarrier());
-        selectSubInterval(subIntervalHours);
+        selectSubInterval(subIntervalMinutes);
         updateSubStatusView();
     }
 
@@ -1092,7 +1092,7 @@ public class MainActivity extends Activity {
             return;
         }
         long last = prefs.getLong(PREF_SUB_LAST, 0) * 1000L;
-        long interval = subIntervalHours * 3600_000L;
+        long interval = subIntervalMinutes * 60_000L;
         if (last == 0 || now - last >= interval) {
             refreshSubscription(false);
         }

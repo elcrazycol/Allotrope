@@ -6,15 +6,18 @@ struct HelperStatus: Decodable {
     let server: String?
     let handshake_ms: Double?
     let rtt_ms: Double?
+    let ping_pending: Bool?
     let uptime_secs: Double?
     let message: String?
 
     static let disconnected = HelperStatus(
-        state: "disconnected", carrier: "", server: "", handshake_ms: nil, rtt_ms: nil, uptime_secs: 0, message: ""
+        state: "disconnected", carrier: "", server: "", handshake_ms: nil, rtt_ms: nil,
+        ping_pending: false, uptime_secs: 0, message: ""
     )
 
     var isOn: Bool { state == "connected" || state == "connecting" }
     var isConnected: Bool { state == "connected" }
+    var pingPending: Bool { ping_pending ?? false }
 }
 
 struct HelperServer: Decodable, Identifiable {
@@ -36,6 +39,7 @@ struct HelperResponse: Decodable {
     let name: String?
     let servers: [HelperServer]?
     let pings: [HelperPing]?
+    let ping_pending: Bool?
     let user: String?
     let quota_bytes: UInt64?
     let expires_at: UInt64?
@@ -103,7 +107,11 @@ enum HelperClient {
         if let carrier = carrier, !carrier.isEmpty {
             payload["carrier"] = carrier
         }
-        return try request(payload, timeout: 10)
+        return try request(payload, timeout: 5)
+    }
+
+    static func requestPing() throws -> HelperResponse {
+        try request(["cmd": "request_ping"], timeout: 3)
     }
 
     static func disconnect() throws -> HelperResponse {

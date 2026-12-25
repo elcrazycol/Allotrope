@@ -164,21 +164,32 @@ struct MenuBarView: View {
             }
 
             if model.status.state == "connected" {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                    if let rtt = model.status.rtt_ms {
-                        Text("Пинг \(Int(rtt.rounded())) мс")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text("Измеряем пинг…")
+                Button {
+                    model.requestPing()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform.path.ecg")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                        if model.status.pingPending {
+                            Text("Измеряем пинг…")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        } else if let rtt = model.status.rtt_ms {
+                            Text("Пинг \(Int(rtt.rounded())) мс")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        } else {
+                            Text("Пинг — нажми")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
                     }
-                    Spacer()
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(model.status.pingPending)
             }
 
             if let error = model.errorText, !error.isEmpty {
@@ -234,7 +245,7 @@ struct SettingsView: View {
         self.onClose = onClose
         _keyDraft = State(initialValue: model.subscriptionUrl.isEmpty ? model.key : model.subscriptionUrl)
         _carrierDraft = State(initialValue: model.carrierChoice)
-        _intervalDraft = State(initialValue: model.subIntervalHours)
+        _intervalDraft = State(initialValue: model.subIntervalMinutes)
     }
 
     private var trimmedKey: String {
@@ -278,9 +289,9 @@ struct SettingsView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
                 Picker("Обновление подписки", selection: $intervalDraft) {
-                    Text("Каждые 3 часа").tag(3)
-                    Text("Каждые 6 часов").tag(6)
-                    Text("Каждые 12 часов").tag(12)
+                    Text("Каждые 15 минут").tag(15)
+                    Text("Каждый час").tag(60)
+                    Text("Каждые 3 часа").tag(180)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -300,7 +311,7 @@ struct SettingsView: View {
                 Button("Закрыть") { onClose() }
                     .keyboardShortcut(.cancelAction)
                 Button("Сохранить") {
-                    if model.saveSettings(key: keyDraft, carrier: carrierDraft, intervalHours: intervalDraft) {
+                    if model.saveSettings(key: keyDraft, carrier: carrierDraft, intervalMinutes: intervalDraft) {
                         onClose()
                     }
                 }

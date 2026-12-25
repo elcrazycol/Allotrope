@@ -1303,31 +1303,23 @@ pub async fn select_endpoint_for_connect(
             (idx, result)
         });
     }
-    let mut best: Option<(usize, f64, String)> = None;
-    let mut errors = 0usize;
+    // Do not wait for dead/unreachable servers: the first successful probe
+    // is already the fastest responding endpoint. Remaining probes are
+    // aborted as soon as a live server answers.
     while let Some(joined) = set.join_next().await {
         let Ok((idx, result)) = joined else {
-            errors += 1;
             continue;
         };
-        match result {
-            Ok((ms, carrier)) => {
-                if best.as_ref().is_none_or(|(_, best_ms, _)| ms < *best_ms) {
-                    best = Some((idx, ms, carrier));
-                }
-            }
-            Err(_) => errors += 1,
+        if let Ok((ms, carrier)) = result {
+            set.abort_all();
+            return Ok(SelectedEndpoint {
+                server: servers[idx].clone(),
+                carrier,
+                rtt_ms: Some(ms),
+                auto_carrier,
+            });
         }
     }
-    if let Some((idx, ms, carrier)) = best {
-        return Ok(SelectedEndpoint {
-            server: servers[idx].clone(),
-            carrier,
-            rtt_ms: Some(ms),
-            auto_carrier,
-        });
-    }
-    let _ = errors;
     // Nothing answered a probe: still try the first server with the key's
     // default carrier (or the explicit override) so the caller can surface a
     // concrete connection error.
@@ -1357,7 +1349,7 @@ pub async fn ping_all_servers(
         let carrier = carrier.clone();
         set.spawn(async move {
             let result = tokio::time::timeout(
-                Duration::from_secs(7),
+                Duration::from_secs(3),
                 probe_server_best_carrier(&server, carrier.as_deref()),
             )
             .await;
@@ -1462,8 +1454,8 @@ pub struct L3Options {
     /// Configure interface addresses and routes (desktop helper/CLI). When
     /// false the device is already configured (Android VpnService).
     pub configure: bool,
-    /// Automatically measure RTT every 2 s (desktop). When false, pings run
-    /// only when `ClientStatus::request_ping()` is called (Android).
+    /// Automatically measure RTT every 2 s (CLI). When false, pings run
+    /// only when `ClientStatus::request_ping()` is called (desktop/mobile UI).
     pub auto_ping: bool,
     pub verbose: bool,
     pub l3_fec: Option<L3FecConfig>,
@@ -1576,7 +1568,20 @@ pub async fn l3_options_with_failover(
         });
     }
     let mut collected: Vec<Option<L3Options>> = vec![None; profile.servers.len()];
-    while let Some(joined) = set.join_next().await {
+    // Resolve fallback servers in the background but never block the initial
+    // connection for long on a dead server's DNS: collect what resolves within
+    // a short grace window and proceed with the rest.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let joined = match tokio::time::timeout(remaining, set.join_next()).await {
+            Ok(Some(joined)) => joined,
+            Ok(None) => break,
+            Err(_) => break,
+        };
         let Ok((idx, result)) = joined else {
             continue;
         };
@@ -1595,6 +1600,7 @@ pub async fn l3_options_with_failover(
             }
         }
     }
+    set.abort_all();
     let failovers = collected.into_iter().flatten().collect();
     Ok((primary, failovers))
 }

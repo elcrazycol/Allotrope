@@ -9,7 +9,7 @@
   const IS_TAURI = !!TAURI;
   const AUTO = "__auto__";
   const PROTOCOL_LABELS = ["Авто", "TLS", "Media"];
-  const SUB_INTERVAL_LABELS = ["3 ч", "6 ч", "12 ч"];
+  const SUB_INTERVAL_LABELS = ["15 мин", "1 ч", "3 ч"];
 
   const ls = {
     get(key, fallback) {
@@ -52,7 +52,7 @@
   }
 
   function normalizeInterval(value) {
-    return value === 6 || value === 12 ? value : 3;
+    return value === 60 || value === 180 ? value : 15;
   }
 
   function isAutoSelection(value) {
@@ -145,7 +145,7 @@
     draftCarrier: "",
     serverSelection: ls.get("serverSelection", AUTO) || AUTO,
     subscriptionUrl: ls.get("subscriptionUrl", ""),
-    subIntervalHours: normalizeInterval(parseInt(ls.get("subIntervalHours", "3"), 10)),
+    subIntervalMinutes: normalizeInterval(parseInt(ls.get("subIntervalMinutes", ls.get("subIntervalHours", "15")), 10)),
     deviceName: ls.get("deviceName", ""),
     meta: loadMeta(),
     servers: [],
@@ -211,12 +211,15 @@
     },
     key: "ATP1-DEMO-DEMO-DEMO",
     timer: null,
+    pingTimer: null,
+    pings: [],
+    pingPending: false,
   };
 
   async function mockInvoke(cmd, args) {
     await sleep(20);
     if (cmd === "hostname") return "DESKTOP-DEMO";
-    if (cmd === "app_version") return "0.11.0";
+    if (cmd === "app_version") return "0.11.1";
     if (cmd === "install_helper") return null;
     if (cmd === "read_clipboard") return mock.key;
     if (cmd === "helper_call") return mockHelper(args.request);
@@ -226,16 +229,23 @@
   async function mockHelper(request) {
     await sleep(45);
     const cmd = request.cmd;
-    const base = () => ({
-      ok: true,
-      version: "0.11.0",
-      name: "Allotrope",
-      user: mock.meta.user,
-      quota_bytes: mock.meta.quota,
-      expires_at: mock.meta.expires,
-      max_devices: mock.meta.maxDevices,
-      status: Object.assign({}, mock.status),
-    });
+    const base = () => {
+      const out = {
+        ok: true,
+        version: "0.11.1",
+        name: "Allotrope",
+        user: mock.meta.user,
+        quota_bytes: mock.meta.quota,
+        expires_at: mock.meta.expires,
+        max_devices: mock.meta.maxDevices,
+        status: Object.assign({}, mock.status),
+      };
+      if (mock.pings.length) {
+        out.pings = mock.pings.map((p) => Object.assign({}, p));
+        out.ping_pending = mock.pingPending;
+      }
+      return out;
+    };
     if (cmd === "status") return base();
     if (cmd === "describe") {
       if (!String(request.key || "").startsWith("ATP1-")) {
@@ -257,14 +267,31 @@
       });
     }
     if (cmd === "ping_servers") {
-      await sleep(260);
-      const pings = mock.servers.map((srv, i) => ({
+      if (mock.pingTimer) clearTimeout(mock.pingTimer);
+      mock.pings = mock.servers.map((srv) => ({
         name: srv.name,
         host: srv.host,
-        rtt_ms: [41, 67, 112][i % 3],
+        rtt_ms: null,
         error: null,
       }));
-      return Object.assign(base(), { servers: mock.servers.slice(), pings });
+      mock.pingPending = true;
+      mock.pingTimer = setTimeout(() => {
+        mock.pings.forEach((p, i) => {
+          p.rtt_ms = [41, 67, 112][i % 3];
+        });
+        mock.pingPending = false;
+      }, 900);
+      return Object.assign(base(), { servers: mock.servers.slice() });
+    }
+    if (cmd === "request_ping") {
+      if (mock.status.state === "connected" && !mock.status.ping_pending) {
+        mock.status = Object.assign({}, mock.status, { ping_pending: true });
+        setTimeout(() => {
+          if (mock.status.state !== "connected") return;
+          mock.status = Object.assign({}, mock.status, { ping_pending: false, rtt_ms: 37 });
+        }, 420);
+      }
+      return base();
     }
     if (cmd === "connect") {
       if (mock.timer) clearTimeout(mock.timer);
@@ -288,7 +315,7 @@
           state: "connected",
           carrier,
           handshake_ms: 84,
-          rtt_ms: 41,
+          rtt_ms: null,
           server: target,
           ping_pending: false,
           uptime_secs: 1,
@@ -299,6 +326,8 @@
     }
     if (cmd === "disconnect") {
       if (mock.timer) clearTimeout(mock.timer);
+      if (mock.pingTimer) clearTimeout(mock.pingTimer);
+      mock.pingPending = false;
       mock.status = {
         state: "disconnected",
         carrier: "",
@@ -373,7 +402,7 @@
       btn.classList.toggle("selected", (btn.dataset.value || "") === S.draftCarrier);
     }
     for (const btn of els.subIntervalRow.querySelectorAll("button")) {
-      btn.classList.toggle("selected", parseInt(btn.dataset.value, 10) === S.subIntervalHours);
+      btn.classList.toggle("selected", parseInt(btn.dataset.value, 10) === S.subIntervalMinutes);
     }
     rerenderLabels();
   }
@@ -580,12 +609,31 @@
     if (changed) saveMeta();
   }
 
+  function applyPingSnapshot(r) {
+    if (!r) return;
+    if (Array.isArray(r.pings)) {
+      const map = {};
+      for (const item of r.pings) {
+        map[item.name] = {
+          rttMs: item.rtt_ms,
+          error: item.error,
+          done: item.rtt_ms !== null && item.rtt_ms !== undefined ? true : !!item.error,
+        };
+      }
+      S.pings = map;
+    }
+    if (typeof r.ping_pending === "boolean") {
+      S.pingAllPending = r.ping_pending;
+    }
+  }
+
   function applyResponse(r) {
     if (!r) return;
     if (r.version) S.helperVersion = r.version;
     if (r.name) S.profileName = r.name;
     if (r.servers) S.servers = r.servers;
     applyMeta(r);
+    applyPingSnapshot(r);
     if (r.status) S.status = r.status;
   }
 
@@ -627,22 +675,29 @@
     try {
       const r = await helper(req);
       if (key === S.key && r && r.ok) {
-        if (r.servers && r.servers.length) {
-          S.servers = r.servers;
-          if (S.sheetOpen) buildServerRows();
+        if (r.servers && r.servers.length) S.servers = r.servers;
+        applyPingSnapshot(r);
+        if (S.sheetOpen) {
+          buildServerRows();
+          updateServerSheet();
         }
-        const map = {};
-        for (const item of r.pings || []) {
-          map[item.name] = { rttMs: item.rtt_ms, error: item.error, done: true };
-        }
-        S.pings = map;
+      } else {
+        S.pingAllPending = false;
       }
     } catch (_) {
       // Leave dashes when helper cannot be reached.
-    } finally {
       S.pingAllPending = false;
-      updateServerSheet();
     }
+    updateServerSheet();
+  }
+
+  async function requestPing() {
+    if (S.status.state !== "connected" || S.status.ping_pending) return;
+    try {
+      const r = await helper({ cmd: "request_ping" });
+      applyResponse(r);
+      render();
+    } catch (_) {}
   }
 
   async function refresh() {
@@ -841,7 +896,7 @@
     const now = Date.now();
     if (S.lastSubAttempt > 0 && now - S.lastSubAttempt < 60000) return;
     const lastMs = (S.meta.last || 0) * 1000;
-    const intervalMs = S.subIntervalHours * 3600 * 1000;
+    const intervalMs = S.subIntervalMinutes * 60 * 1000;
     if (lastMs === 0 || now - lastMs >= intervalMs) {
       refreshSubscription(false);
     }
@@ -1013,7 +1068,7 @@
       } else if (S.status.rtt_ms && S.status.rtt_ms > 0) {
         els.pingBtn.textContent = `Пинг ${Math.round(S.status.rtt_ms)} мс`;
       } else {
-        els.pingBtn.textContent = "Пинг —";
+        els.pingBtn.textContent = "Пинг — нажми";
       }
     } else if (state === "connecting") {
       const message = S.status.message || "";
@@ -1065,7 +1120,7 @@
     els.toggle.addEventListener("click", toggle);
     els.serverBtn.addEventListener("click", openServerSheet);
     els.settingsBtn.addEventListener("click", () => showSetup(true));
-    els.pingBtn.addEventListener("click", () => refresh());
+    els.pingBtn.addEventListener("click", () => requestPing());
 
     els.keyInput.addEventListener("input", () => showSetupError(""));
     els.keyInput.addEventListener("keydown", (event) => {
@@ -1097,8 +1152,9 @@
     els.subIntervalRow.addEventListener("click", (event) => {
       const btn = event.target.closest("button");
       if (!btn) return;
-      S.subIntervalHours = normalizeInterval(parseInt(btn.dataset.value, 10));
-      ls.set("subIntervalHours", S.subIntervalHours);
+      S.subIntervalMinutes = normalizeInterval(parseInt(btn.dataset.value, 10));
+      ls.set("subIntervalMinutes", S.subIntervalMinutes);
+      ls.remove("subIntervalHours");
       renderSetupSelection();
       updateSubStatusView();
     });
@@ -1236,6 +1292,8 @@
   async function init() {
     bindEvents();
     applyDemoPreset();
+    ls.set("subIntervalMinutes", S.subIntervalMinutes);
+    ls.remove("subIntervalHours");
     try {
       S.appVersion = (await invoke("app_version")) || "";
     } catch (_) {}

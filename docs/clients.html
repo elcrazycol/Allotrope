@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Клиенты Allotrope — Android, macOS, Windows</title>
-<meta name="description" content="Клиенты Allotrope: Android APK, macOS DMG и Windows-клиент на Wintun. Скачать последнюю версию с GitHub Releases.">
+<meta name="description" content="Клиенты Allotrope: Android APK, macOS DMG и Windows-клиент на Wintun. Один ключ, одна подписка — все устройства и серверы.">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <link rel="stylesheet" href="wiki.css">
 </head>
@@ -15,7 +15,7 @@
     <nav class="nav">
       <a href="index.html">Главная</a>
       <a href="server.html">Сервер</a>
-      <a href="clients.html">Клиенты</a>
+      <a class="active" href="clients.html">Клиенты</a>
       <a href="compare.html">Сравнение</a>
       <a href="troubleshooting.html">Помощь</a>
       <a class="gh" href="https://github.com/elcrazycol/Allotrope" target="_blank" rel="noopener">GitHub ↗</a>
@@ -24,45 +24,92 @@
 </header>
 
 <main>
-  <section class="client-index-hero">
+  <section class="client-picker">
     <div class="wrap">
-      <div class="eyebrow">clients · ATP/1</div>
-      <h1>Клиенты</h1>
-      <p class="lead">Одна подписка — все устройства и серверы. Выберите платформу: для каждой ОС своя страница с загрузкой последней версии с GitHub Releases.</p>
-
-      <div class="os-grid">
-        <a class="os-card android" href="android.html">
-          <div class="os-top">
-            <span class="os-platform">Android</span>
-            <span class="os-status">Доступно</span>
+      <div class="picker-intro">
+        <div>
+          <div class="eyebrow">clients · ATP/1</div>
+          <h1>Один ключ.<br><span class="picker-grad">Любой экран.</span></h1>
+        </div>
+        <div class="picker-lead">
+          <p class="lead">Одна подписка — все устройства и серверы. Выбери платформу: у каждой свой характер и свой клиент, но общий протокол, серверы, расход и срок действия.</p>
+          <div class="picker-quick">
+            <span><i class="pick-dot android"></i>Android</span>
+            <span><i class="pick-dot mac"></i>macOS</span>
+            <span><i class="pick-dot win"></i>Windows</span>
+            <em>3 платформы · один ATP1-…</em>
           </div>
-          <h2>Allotrope для Android</h2>
-          <p>VpnService, виджет 1×1, честный пинг по нажатию, переключение серверов и сканер QR-кодов.</p>
-          <div class="os-art"><img class="phone-mini" src="img/phone-connected.png" alt="Android-клиент Allotrope"></div>
-          <div class="os-arrow"><span>Скачать APK</span><span>→</span></div>
+        </div>
+      </div>
+
+      <div class="pick-list">
+        <a class="pick-row pick-android" href="android.html" aria-label="Allotrope для Android — скачать APK">
+          <div class="pick-meta">
+            <span class="pick-num">01</span>
+            <span class="pick-os">Android · VpnService</span>
+            <span class="pick-status"><i></i>Доступно</span>
+          </div>
+          <div class="pick-copy">
+            <h2>Android</h2>
+            <p>Один большой переключатель, честный пинг по нажатию, QR-сканер подписки и виджет 1×1 на домашний экран.</p>
+            <div class="pick-chips">
+              <span>VpnService</span><span>виджет 1×1</span><span>QR-сканер</span><span>пинг по нажатию</span>
+            </div>
+          </div>
+          <div class="pick-art pick-art-android" aria-hidden="true">
+            <span class="pick-glow"></span>
+            <div class="pick-phone"><img src="img/phone-connected.png" alt=""></div>
+          </div>
+          <div class="pick-go"><span>Скачать APK</span><b>→</b></div>
         </a>
 
-        <a class="os-card mac" href="macos.html">
-          <div class="os-top">
-            <span class="os-platform">macOS</span>
-            <span class="os-status">Доступно</span>
+        <a class="pick-row pick-mac" href="macos.html" aria-label="Allotrope для macOS — скачать DMG">
+          <div class="pick-meta">
+            <span class="pick-num">02</span>
+            <span class="pick-os">macOS · Menu bar</span>
+            <span class="pick-status"><i></i>Доступно</span>
           </div>
-          <h2>Allotrope для macOS</h2>
-          <p>Живёт в строке меню: один переключатель, выбор сервера, данные подписки и никаких лишних окон.</p>
-          <div class="os-art"><img src="img/mac-popover.png" alt="macOS-клиент Allotrope"></div>
-          <div class="os-arrow"><span>Скачать для macOS</span><span>→</span></div>
+          <div class="pick-copy">
+            <h2>macOS</h2>
+            <p>Живёт в строке меню: компактный поповер, переключатель, пинг по нажатию и кнопка «Обновить подписку». Никаких лишних окон.</p>
+            <div class="pick-chips">
+              <span>menu bar</span><span>Universal</span><span>macOS 11+</span><span>DMG</span>
+            </div>
+          </div>
+          <div class="pick-art pick-art-mac" aria-hidden="true">
+            <span class="pick-glow"></span>
+            <img class="pick-macshot" src="img/mac-popover.png" alt="">
+            <img class="pick-macicon" src="img/app-icon.png" alt="">
+          </div>
+          <div class="pick-go"><span>Скачать DMG</span><b>→</b></div>
         </a>
 
-        <a class="os-card windows" href="windows.html">
-          <div class="os-top">
-            <span class="os-platform">Windows</span>
-            <span class="os-status">Доступно</span>
+        <a class="pick-row pick-win" href="windows.html" aria-label="Allotrope для Windows — скачать установщик">
+          <div class="pick-meta">
+            <span class="pick-num">03</span>
+            <span class="pick-os">Windows · Wintun</span>
+            <span class="pick-status"><i></i>Доступно</span>
           </div>
-          <h2>Allotrope для Windows</h2>
-          <p>Нативное окно в стиле Android-клиента: один переключатель, трей, Wintun, живая подписка и мультисервер.</p>
-          <div class="os-art"><img src="img/win-client.png" alt="Windows-клиент Allotrope"></div>
-          <div class="os-arrow"><span>Скачать для Windows</span><span>→</span></div>
+          <div class="pick-copy">
+            <h2>Windows</h2>
+            <p>Нативное окно в стиле Android-клиента: Wintun, системный трей, живая подписка и мультисервер с режимом «Авто».</p>
+            <div class="pick-chips">
+              <span>Wintun</span><span>системный трей</span><span>Windows 10/11</span><span>NSIS + portable</span>
+            </div>
+          </div>
+          <div class="pick-art pick-art-win" aria-hidden="true">
+            <span class="pick-glow"></span>
+            <img class="pick-winshot back" src="img/win-settings.png" alt="">
+            <img class="pick-winshot front" src="img/win-client.png" alt="">
+          </div>
+          <div class="pick-go"><span>Скачать для Windows</span><b>→</b></div>
         </a>
+      </div>
+
+      <div class="picker-foot">
+        <span>Не знаешь, с чего начать?</span>
+        <a href="#key">Как работает подписка ↓</a>
+        <a href="server.html">Сначала поставить свой сервер →</a>
       </div>
     </div>
   </section>
@@ -74,7 +121,7 @@
       <table>
         <thead><tr><th>Формат</th><th>Откуда взять</th><th>Что умеет</th></tr></thead>
         <tbody>
-          <tr><td><b>Ссылка подписки</b><br><code>https://домен/sub/…</code></td><td>Панель → Пользователи → «Ключ» → «Копировать ссылку» или QR подписки. У каждого пользователя своя.</td><td><b>Рекомендуется.</b> Клиент сам обновляет ключ, список серверов, расход и лимит трафика, срок действия и статус. Интервал в настройках: 3 / 6 / 12 часов (по умолчанию 3 ч), плюс ручная кнопка «Обновить».</td></tr>
+          <tr><td><b>Ссылка подписки</b><br><code>https://домен/sub/…</code></td><td>Панель → Пользователи → «Ключ» → «Копировать ссылку» или QR подписки. У каждого пользователя своя.</td><td><b>Рекомендуется.</b> Клиент сам обновляет ключ, список серверов, расход и лимит трафика, срок действия и статус. Интервал в настройках: 15 минут / 1 час / 3 часа (по умолчанию 15 минут), плюс ручная кнопка «Обновить».</td></tr>
           <tr><td><b>Статический ключ</b><br><code>ATP1-…</code></td><td>Панель → «Ключ» → «Копировать ключ» / QR ключа; либо установочный ключ <code>owner</code> в <code>/etc/allotrope/subscription.txt</code>.</td><td>Работает офлайн и в Media-only установках без домена, содержит все серверы из панели на момент копирования. Не обновляется автоматически: после переименования/добавления сервера или смены лимита нужно скопировать заново.</td></tr>
         </tbody>
       </table>
@@ -89,7 +136,7 @@ sudo cat /etc/allotrope/subscription.txt</code></pre></div>
       <ul>
         <li>В панели у каждого пользователя есть ссылка <code>https://домен/sub/…</code> и QR. Она отдаётся на обычном TLS 443 через decoy-обработчик — новых портов открывать не нужно.</li>
         <li>В ответе сервер на лету собирает свежий мульти-ключ, список серверов, общий расход и лимит, срок действия, активные устройства и статус.</li>
-        <li><b>Автообновление:</b> в настройках Android, macOS и Windows выбирается 3 / 6 / 12 часов (по умолчанию 3 часа).</li>
+        <li><b>Автообновление:</b> в настройках Android, macOS и Windows выбирается 15 минут / 1 час / 3 часа (по умолчанию 15 минут).</li>
         <li><b>Ручное обновление:</b> Android — кнопка «Обновить» в панели выбора серверов рядом с «Пропинговать все»; macOS — «Обновить подписку» в поповере; Windows — «Обновить» в шторке выбора серверов.</li>
         <li>Автоматически подхватываются: добавление/удаление/переименование серверов, смена лимита/квоты/срока/имени, вкл/выкл, сброс трафика и кик, онлайн-статус серверов.</li>
         <li>Перевыпуск ключа в панели меняет и ключ, и ссылку подписки: старую ссылку нужно заменить новой из панели.</li>
@@ -100,10 +147,11 @@ sudo cat /etc/allotrope/subscription.txt</code></pre></div>
       <p>Один ключ <code>ATP1-…</code> или ссылка подписки может содержать несколько серверов с именами. В центральной панели серверы добавляются по агенту 8443 и синхронизируются автоматически (<a href="server-panel.html#multiserver">гайд по мультисерверу</a>); для ручного объединения без панели есть <code>atp profile-merge</code> (<a href="server-panel.html#merge">инструкция</a>). Клиенты поддерживают режим <b>«Авто»</b>, ручной выбор и автоматический failover.</p>
       <ul>
         <li>Клик/тап по названию сервера открывает список: <b>«Авто»</b> и ниже все сервера из ключа с пингом.</li>
-        <li>Кнопка <b>«Пропинговать все»</b> параллельно отправляет шифрованный ATP PING/PONG каждому серверу и показывает RTT.</li>
-        <li>Выбранный сервер или «Авто» запоминается и переживает перезапуск приложения. В режиме «Авто» выбирается сервер с минимальным пингом.</li>
+        <li>Кнопка <b>«Пропинговать все»</b> параллельно отправляет шифрованный ATP PING/PONG каждому серверу и показывает результаты по мере ответа — мёртвый сервер не задерживает остальные (таймаут 3 с).</li>
+        <li>Выбранный сервер или «Авто» запоминается и переживает перезапуск приложения. В режиме «Авто» клиент подключается к первому ответившему серверу, не дожидаясь мёртвых.</li>
         <li>Если активный сервер перестал отвечать, клиент сам переподключается, а при недоступности — автоматически переходит на следующий сервер из подписки.</li>
         <li><b>Протокол «Авто»</b>: клиент сам проверяет TLS и Media, выбирает самый быстрый рабочий и при обрыве автоматически переключается между ними. TLS / Media можно выбрать и вручную.</li>
+        <li><b>Пинг по нажатию:</b> в Android, macOS и Windows пинг на главном экране/в поповере измеряется только по нажатию, без фоновых замеров каждую секунду.</li>
         <li>Клиенты показывают <b>название сервера из панели</b> и метаданные: имя пользователя, расход/лимит трафика и срок действия. В Android-настройках можно выбрать, какие из этих данных показывать на главном экране.</li>
         <li><b>Формат ключа v3</b> с per-server <code>auth</code> (токен, key-id, квота, срок, max_devices) — основа мультиюзер-панели; старые <code>v1/v2</code> ключи читаются автоматически.</li>
       </ul>

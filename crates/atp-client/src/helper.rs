@@ -20,11 +20,12 @@ use tokio::net::UnixListener;
 use tokio::sync::{watch, Mutex};
 
 use crate::client::{
-    l3_plan_with_failover, normalize_carrier_override, ping_all_servers, run_l3_with_failover,
-    select_endpoint_for_connect, ServerPing,
+    l3_plan_with_failover, normalize_carrier_override, probe_server_best_carrier,
+    run_l3_with_failover, select_endpoint_for_connect, ServerPing,
 };
 use crate::status::{ClientStatus, StatusSnapshot};
 use atp_profile::Profile;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -90,6 +91,8 @@ struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pings: Option<Vec<ServerPing>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ping_pending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quota_bytes: Option<u64>,
@@ -113,10 +116,18 @@ struct SessionHandle {
     join: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Debug, Default)]
+struct PingState {
+    generation: u64,
+    pending: bool,
+    pings: Vec<ServerPing>,
+}
+
 struct Shared {
     status: Arc<ClientStatus>,
     name: std::sync::Mutex<String>,
     meta: std::sync::Mutex<SubscriptionMeta>,
+    ping: std::sync::Mutex<PingState>,
     session: Mutex<Option<SessionHandle>>,
     session_gen: AtomicU64,
 }
@@ -140,6 +151,19 @@ impl Shared {
         pings: Option<Vec<ServerPing>>,
     ) -> Response {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ping = self.ping.lock().unwrap_or_else(|e| e.into_inner());
+        let pings = pings.or_else(|| {
+            if ping.pings.is_empty() {
+                None
+            } else {
+                Some(ping.pings.clone())
+            }
+        });
+        let ping_pending = if pings.is_some() {
+            Some(ping.pending)
+        } else {
+            None
+        };
         Response {
             ok,
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -147,6 +171,7 @@ impl Shared {
             name: Some(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             servers,
             pings,
+            ping_pending,
             user: meta.user,
             quota_bytes: meta.quota_bytes,
             expires_at: meta.expires_at,
@@ -176,6 +201,7 @@ fn shared_state() -> Arc<Shared> {
         status: Arc::new(ClientStatus::new()),
         name: std::sync::Mutex::new(String::new()),
         meta: std::sync::Mutex::new(SubscriptionMeta::default()),
+        ping: std::sync::Mutex::new(PingState::default()),
         session: Mutex::new(None),
         session_gen: AtomicU64::new(0),
     })
@@ -469,6 +495,10 @@ where
         "describe" => handle_describe(&shared, &req),
         "fetch_subscription" => handle_fetch_subscription(&shared, &req).await,
         "connect" => handle_connect(&shared, req).await,
+        "request_ping" => {
+            shared.status.request_ping();
+            shared.response(true, None)
+        }
         "ping_servers" => handle_ping_servers(&shared, req).await,
         "disconnect" => handle_disconnect(&shared).await,
         other => shared.response(false, Some(format!("unknown command {other:?}"))),
@@ -490,6 +520,20 @@ fn handle_describe(shared: &Arc<Shared>, req: &Request) -> Response {
     };
     shared.remember_profile(&profile);
     let servers = server_infos(&profile);
+    {
+        let mut ping = shared.ping.lock().unwrap_or_else(|e| e.into_inner());
+        let same = ping.pings.len() == servers.len()
+            && ping
+                .pings
+                .iter()
+                .zip(servers.iter())
+                .all(|(p, s)| p.name == s.name && p.host == s.host);
+        if !ping.pings.is_empty() && !same {
+            ping.generation = ping.generation.wrapping_add(1);
+            ping.pending = false;
+            ping.pings.clear();
+        }
+    }
     shared.response_full(true, None, Some(servers), None)
 }
 
@@ -540,10 +584,82 @@ async fn handle_ping_servers(shared: &Arc<Shared>, req: Request) -> Response {
         .carrier
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let pings = ping_all_servers(&profile, carrier).await;
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
     let servers = server_infos(&profile);
-    shared.response_full(true, None, Some(servers), Some(pings))
+    let gen = {
+        let mut state = shared.ping.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        let gen = state.generation;
+        state.pending = true;
+        state.pings = profile
+            .servers
+            .iter()
+            .map(|s| ServerPing {
+                name: s.name.clone(),
+                host: s.host.clone(),
+                rtt_ms: None,
+                error: None,
+                carrier: None,
+            })
+            .collect();
+        gen
+    };
+    let profile_for_task = profile.clone();
+    let weak = Arc::downgrade(shared);
+    tokio::spawn(async move {
+        type PingProbe = std::result::Result<(f64, String), String>;
+        let mut set: JoinSet<(usize, PingProbe)> = JoinSet::new();
+        for (idx, server) in profile_for_task.servers.iter().cloned().enumerate() {
+            let carrier = carrier.clone();
+            set.spawn(async move {
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    probe_server_best_carrier(&server, carrier.as_deref()),
+                )
+                .await;
+                let mapped = match result {
+                    Ok(Ok((ms, chosen))) => Ok((ms, chosen)),
+                    Ok(Err(e)) => Err(format!("{e:#}")),
+                    Err(_) => Err("ping timeout".to_string()),
+                };
+                (idx, mapped)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let Ok((idx, result)) = joined else {
+                continue;
+            };
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let mut state = shared.ping.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation != gen {
+                continue;
+            }
+            if let Some(entry) = state.pings.get_mut(idx) {
+                match result {
+                    Ok((ms, chosen)) => {
+                        entry.rtt_ms = Some(ms);
+                        entry.error = None;
+                        entry.carrier = Some(chosen);
+                    }
+                    Err(e) => {
+                        entry.rtt_ms = None;
+                        entry.error = Some(e);
+                        entry.carrier = None;
+                    }
+                }
+            }
+        }
+        if let Some(shared) = weak.upgrade() {
+            let mut state = shared.ping.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation == gen {
+                state.pending = false;
+            }
+        }
+    });
+    shared.response_full(true, None, Some(servers), None)
 }
 
 async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
@@ -647,7 +763,7 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
                 user_auto_protocol,
                 true,
                 "0.0.0.0/1,128.0.0.0/1",
-                true,
+                false,
                 false,
             )
             .await

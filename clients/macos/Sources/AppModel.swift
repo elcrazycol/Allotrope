@@ -19,7 +19,7 @@ final class AppModel: ObservableObject {
     @Published var metaExpiresAt: UInt64?
     @Published var metaMaxDevices: Int?
     @Published var subscriptionUrl: String
-    @Published var subIntervalHours: Int
+    @Published var subIntervalMinutes: Int
     @Published var subStatus: String?
     @Published var subError: String?
     @Published var subRefreshing = false
@@ -49,8 +49,8 @@ final class AppModel: ObservableObject {
         carrierChoice = UserDefaults.standard.string(forKey: "carrierChoice") ?? ""
         serverSelection = UserDefaults.standard.string(forKey: "serverSelection") ?? AppModel.autoSelection
         subscriptionUrl = UserDefaults.standard.string(forKey: "subscriptionUrl") ?? ""
-        let storedInterval = UserDefaults.standard.integer(forKey: "subIntervalHours")
-        subIntervalHours = AppModel.normalizeInterval(storedInterval)
+        let storedInterval = UserDefaults.standard.integer(forKey: "subIntervalMinutes")
+        subIntervalMinutes = AppModel.normalizeInterval(storedInterval > 0 ? storedInterval : 15)
         let storedDevice = UserDefaults.standard.string(forKey: "deviceName") ?? ""
         if storedDevice.isEmpty {
             let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
@@ -70,7 +70,7 @@ final class AppModel: ObservableObject {
     }
 
     static func normalizeInterval(_ value: Int) -> Int {
-        return value == 6 || value == 12 ? value : 3
+        return value == 60 || value == 180 ? value : 15
     }
 
     var hasSubscription: Bool { !subscriptionUrl.isEmpty }
@@ -100,11 +100,14 @@ final class AppModel: ObservableObject {
     }
 
     func pingText(for name: String) -> String {
-        guard let entry = pings[name] else { return "—" }
+        guard let entry = pings[name] else { return pingingAll ? "…" : "—" }
         if let rtt = entry.rttMs {
             return "\(Int(rtt.rounded())) мс"
         }
-        return "—"
+        if let error = entry.error, !error.isEmpty {
+            return "—"
+        }
+        return pingingAll ? "…" : "—"
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {
@@ -176,7 +179,7 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func saveSettings(key newKey: String, carrier: String, intervalHours: Int) -> Bool {
+    func saveSettings(key newKey: String, carrier: String, intervalMinutes: Int) -> Bool {
         let trimmed = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let isUrl = trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://")
@@ -185,8 +188,9 @@ final class AppModel: ObservableObject {
             return false
         }
         let carrierChanged = carrier != carrierChoice
-        subIntervalHours = AppModel.normalizeInterval(intervalHours)
-        UserDefaults.standard.set(subIntervalHours, forKey: "subIntervalHours")
+        subIntervalMinutes = AppModel.normalizeInterval(intervalMinutes)
+        UserDefaults.standard.set(subIntervalMinutes, forKey: "subIntervalMinutes")
+        UserDefaults.standard.removeObject(forKey: "subIntervalHours")
         errorText = nil
         if isUrl {
             let urlChanged = trimmed != subscriptionUrl
@@ -284,7 +288,7 @@ final class AppModel: ObservableObject {
         guard !subscriptionUrl.isEmpty, !subRefreshing else { return }
         if Date().timeIntervalSince(lastSubAttempt) < 30 { return }
         let lastTs = UserDefaults.standard.double(forKey: "lastSubRefresh")
-        let due = lastTs == 0 || Date().timeIntervalSince1970 - lastTs >= Double(subIntervalHours) * 3600
+        let due = lastTs == 0 || Date().timeIntervalSince1970 - lastTs >= Double(subIntervalMinutes) * 60
         if due {
             fetchSubscription(manual: false)
         }
@@ -336,16 +340,46 @@ final class AppModel: ObservableObject {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.pingingAll = false
-                guard key == self.key, let response, response.ok else { return }
-                if let servers = response.servers, !servers.isEmpty {
-                    self.servers = servers
+                guard key == self.key else { return }
+                if let response, response.ok {
+                    if let servers = response.servers, !servers.isEmpty {
+                        self.servers = servers
+                    }
+                    self.applyPingSnapshot(response)
+                } else {
+                    self.pingingAll = false
                 }
-                var map: [String: PingEntry] = [:]
-                for item in response.pings ?? [] {
-                    map[item.name] = PingEntry(rttMs: item.rtt_ms, error: item.error)
+            }
+        }
+    }
+
+    private func applyPingSnapshot(_ response: HelperResponse) {
+        if let pings = response.pings {
+            var map: [String: PingEntry] = [:]
+            for item in pings {
+                map[item.name] = PingEntry(rttMs: item.rtt_ms, error: item.error)
+            }
+            self.pings = map
+        }
+        if let pending = response.ping_pending {
+            self.pingingAll = pending
+        }
+    }
+
+    func requestPing() {
+        guard status.state == "connected", !status.pingPending else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var response: HelperResponse?
+            do {
+                response = try HelperClient.requestPing()
+            } catch {
+                response = nil
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let response {
+                    self.apply(response)
                 }
-                self.pings = map
             }
         }
     }
@@ -431,6 +465,7 @@ final class AppModel: ObservableObject {
             profileName = name
         }
         applyMeta(response)
+        applyPingSnapshot(response)
         if let next = response.status {
             let oldState = status.state
             status = next

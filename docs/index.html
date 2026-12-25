@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Allotrope — личный VPN-сервер за одну команду</title>
-<meta name="description" content="Allotrope (ATP/1) — открытый self-hosted VPN для жёстких блокировок: установка сервера одной командой, встроенная панель с живыми подписками и агентами, клиенты для Android и macOS, TLS/WS + DTLS-SRTP.">
+<meta name="description" content="Allotrope (ATP/1) — открытый self-hosted VPN для жёстких блокировок: установка сервера одной командой, встроенная панель с живыми подписками и агентами, клиенты для Windows, macOS и Android, TLS/WS + DTLS-SRTP.">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <link rel="stylesheet" href="wiki.css">
 </head>
@@ -32,8 +32,7 @@
         <p class="lead">Allotrope — устойчивый к DPI туннель для жёстких блокировок. Один VPS, встроенная панель с живыми подписками и ноль ручной настройки: TLS/WS под видом обычного HTTPS и DTLS-SRTP под видом WebRTC-медиа.</p>
         <div class="actions">
           <a class="btn btn-primary" href="server.html">Установить сервер →</a>
-          <a class="btn btn-ghost" href="clients.html">Клиенты Android / macOS</a>
-          <a class="btn btn-ghost" href="https://github.com/elcrazycol/Allotrope/releases/latest" target="_blank" rel="noopener">Скачать ↗</a>
+          <a class="btn btn-ghost" href="clients.html">Клиенты для Windows / macOS / Android</a>
         </div>
       </div>
       <div class="hero-art">
@@ -44,12 +43,11 @@
 
   <section class="section minimal-section">
     <div class="wrap">
-      <div class="section-head">
+      <div class="section-head no-sub">
         <div>
           <div class="section-kicker">ATP/1</div>
           <h2>Как это работает?</h2>
         </div>
-        <p class="sub">Никаких самописных «выглядит как случайные байты» протоколов: на проводе — легитимные транспортные профили, а внутри — собственное шифрование с постквантовым обменом ключей.</p>
       </div>
       <div class="minimal-grid">
         <article class="minimal-item">
@@ -77,7 +75,7 @@
           <span class="num">04</span>
           <div>
             <h3>Панель, подписки и клиенты</h3>
-            <p>Встроенная панель на <code>127.0.0.1:8088</code>: пользователи, квоты, устройства, агенты и живые ссылки подписки с QR. Android и macOS сами обновляют серверы, расход и срок действия.</p>
+            <p>Встроенная панель на <code>127.0.0.1:8088</code>: пользователи, квоты, устройства, агенты и живые ссылки подписки с QR. Android, macOS и Windows сами обновляют серверы, расход и срок действия.</p>
           </div>
         </article>
       </div>
@@ -94,19 +92,18 @@
 
   <section class="section compare-teaser-section">
     <div class="wrap">
-      <div class="section-head">
+      <div class="section-head no-sub">
         <div>
           <div class="section-kicker">сравнение</div>
           <h2>Allotrope или Xray?</h2>
         </div>
-        <p class="sub">VLESS + REALITY, XTLS Vision, транспорты и вот это всё — без религии и маркетинга. Честно о том, где сильнее Allotrope, а где Xray.</p>
       </div>
       <div class="compare-teaser">
         <div class="teaser-card allotrope">
           <div class="teaser-label">Allotrope · ATP/1</div>
           <h3>Личный VPN из коробки</h3>
           <ul>
-            <li>Одна команда на сервер + нативные Android/macOS</li>
+            <li>Одна команда на сервер + нативные Windows / macOS / Android</li>
             <li>Свой домен, decoy-сайт, TLS/WS и DTLS-SRTP Media</li>
             <li>Авто-выбор и автоматический failover серверов</li>
             <li>Панель, живые подписки, устройства и агенты</li>
@@ -150,7 +147,7 @@
         </div>
         <div class="step">
           <h3>Подключите клиент</h3>
-          <p>В панели создайте пользователя и скопируйте <b>ссылку подписки</b> или QR (либо статический ключ <code>ATP1-…</code> из <code>/etc/allotrope/subscription.txt</code>). Вставьте в Android/macOS-клиент или отсканируйте QR и нажмите переключатель.</p>
+          <p>В панели создайте пользователя и скопируйте <b>ссылку подписки</b> или QR (либо статический ключ <code>ATP1-…</code> из <code>/etc/allotrope/subscription.txt</code>). Вставьте в Windows/macOS-клиент, в Android-клиент или отсканируйте QR и нажмите переключатель.</p>
         </div>
       </div>
       <p><a class="btn btn-primary" href="server-plan.html">Начать с параметров VPS →</a> <a class="btn btn-ghost" href="server-install.html">Сразу к установке</a></p>
