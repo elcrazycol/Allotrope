@@ -164,6 +164,8 @@
       message: "",
     },
     helperInstalled: false,
+    helperVersion: "",
+    appVersion: "",
     busy: false,
     installing: false,
     errorText: "",
@@ -214,7 +216,7 @@
   async function mockInvoke(cmd, args) {
     await sleep(20);
     if (cmd === "hostname") return "DESKTOP-DEMO";
-    if (cmd === "app_version") return "0.10.3";
+    if (cmd === "app_version") return "0.11.0";
     if (cmd === "install_helper") return null;
     if (cmd === "read_clipboard") return mock.key;
     if (cmd === "helper_call") return mockHelper(args.request);
@@ -226,6 +228,7 @@
     const cmd = request.cmd;
     const base = () => ({
       ok: true,
+      version: "0.11.0",
       name: "Allotrope",
       user: mock.meta.user,
       quota_bytes: mock.meta.quota,
@@ -492,9 +495,9 @@
     setSaveBusy(true);
     showSetupError("");
     try {
-      if (!S.helperInstalled) {
+      if (!S.helperInstalled || helperNeedsUpdate()) {
         try {
-          await ensureHelperInstalled();
+          await ensureHelperInstalled(helperNeedsUpdate());
         } catch (error) {
           showSetupError("Не удалось установить помощник: " + (errText(error) || "ошибка"));
           return;
@@ -579,6 +582,7 @@
 
   function applyResponse(r) {
     if (!r) return;
+    if (r.version) S.helperVersion = r.version;
     if (r.name) S.profileName = r.name;
     if (r.servers) S.servers = r.servers;
     applyMeta(r);
@@ -672,8 +676,12 @@
     }
   }
 
-  async function ensureHelperInstalled() {
-    if (S.helperInstalled) return;
+  function helperNeedsUpdate() {
+    return !!(S.helperInstalled && S.appVersion && S.helperVersion && S.helperVersion !== S.appVersion);
+  }
+
+  async function ensureHelperInstalled(force) {
+    if (S.helperInstalled && !force) return;
     if (S.installing) throw new Error("установка помощника уже выполняется");
     S.installing = true;
     try {
@@ -683,6 +691,7 @@
         try {
           const r = await helper({ cmd: "status" });
           S.helperInstalled = true;
+          S.helperVersion = "";
           applyResponse(r);
           return;
         } catch (error) {
@@ -700,7 +709,7 @@
     if (S.installing) return;
     S.busy = true;
     try {
-      await ensureHelperInstalled();
+      await ensureHelperInstalled(true);
       S.busy = false;
       await loadCatalog();
       await connect();
@@ -718,7 +727,7 @@
     }
     S.errorText = "";
     S.busy = true;
-    if (!S.helperInstalled) {
+    if (!S.helperInstalled || helperNeedsUpdate()) {
       await installHelperThenConnect();
       return;
     }
@@ -1227,6 +1236,9 @@
   async function init() {
     bindEvents();
     applyDemoPreset();
+    try {
+      S.appVersion = (await invoke("app_version")) || "";
+    } catch (_) {}
     await ensureDeviceName();
     const params = new URLSearchParams(window.location.search);
     const demo = !IS_TAURI ? params.get("demo") : null;

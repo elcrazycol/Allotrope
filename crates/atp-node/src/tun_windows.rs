@@ -6,7 +6,7 @@
 //! and Tokio channels so the L3 data plane code stays shared with
 //! macOS/Linux/Android.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CString};
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
@@ -61,7 +61,9 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 unsafe fn load_symbol<T: Copy>(module: isize, name: &str) -> io::Result<T> {
-    let Some(proc) = GetProcAddress(module, name.as_ptr()) else {
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "symbol name contains NUL"))?;
+    let Some(proc) = GetProcAddress(module, c_name.as_ptr() as *const u8) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("wintun.dll does not export {name}"),
@@ -163,10 +165,12 @@ impl Drop for WindowsTun {
 
 /// Opened Windows Wintun device.
 pub struct TunDevice {
+    // Channel endpoints are dropped before `inner` so helper threads stop
+    // promptly even if the device is never split (e.g. failed handshake).
+    rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+    tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     name: String,
     inner: Arc<WindowsTun>,
-    rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
-    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 /// Reader half of the Wintun device.
@@ -178,7 +182,7 @@ pub struct TunReader {
 /// Writer half of the Wintun device.
 pub struct TunWriter {
     // Declared first so the sender is dropped before `_inner` during cleanup.
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
     _inner: Arc<WindowsTun>,
 }
 
@@ -274,7 +278,7 @@ pub fn open_tun() -> io::Result<TunDevice> {
 
     let stopped = Arc::new(AtomicBool::new(false));
     let (packet_tx, packet_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (send_tx, mut send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let session_addr = session as usize;
 
     let reader_stopped = Arc::clone(&stopped);
@@ -315,10 +319,15 @@ pub fn open_tun() -> io::Result<TunDevice> {
         .name("wintun-tx".into())
         .spawn(move || {
             let session = session_addr as *mut c_void;
-            while let Some(packet) = send_rx.blocking_recv() {
+            loop {
                 if writer_stopped.load(Ordering::SeqCst) {
                     break;
                 }
+                let packet = match send_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(packet) => packet,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let mut attempts = 0u32;
                 loop {
                     if writer_stopped.load(Ordering::SeqCst) {
@@ -439,7 +448,7 @@ pub fn configure_interface(
          Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue\n\
          New-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv6 -IPAddress 'fd00:1::1' -PrefixLength 64 -PolicyStore ActiveStore | Out-Null\n\
          Get-NetRoute -InterfaceIndex $idx -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue\n\
-         New-NetRoute -InterfaceIndex $idx -AddressFamily IPv6 -DestinationPrefix '::/0' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null\n\
+         New-NetRoute -InterfaceIndex $idx -DestinationPrefix '::/0' -NextHop '::' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null\n\
          Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -InterfaceMetric 1\n\
          Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -InterfaceMetric 1\n\
          Clear-DnsClientCache"
@@ -468,7 +477,7 @@ pub fn add_route(name: &str, cidr: &str) -> io::Result<()> {
         "$ErrorActionPreference = 'Stop'\n\
          $idx = (Get-NetAdapter -Name {alias}).ifIndex\n\
          Get-NetRoute -InterfaceIndex $idx -DestinationPrefix {dest} -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue\n\
-         New-NetRoute -InterfaceIndex $idx -DestinationPrefix {dest} -RouteMetric 1 -PolicyStore ActiveStore | Out-Null"
+         New-NetRoute -InterfaceIndex $idx -DestinationPrefix {dest} -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null"
     );
     run_powershell(&script)?;
     Ok(())

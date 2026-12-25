@@ -155,8 +155,14 @@ fn run_elevated_install(script: &Path, source_dir: &Path) -> Result<(), String> 
         "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '{}'; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode",
         escaped
     );
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+    let mut command = std::process::Command::new("powershell.exe");
+    command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
         .output()
         .map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
     if output.status.success() {
