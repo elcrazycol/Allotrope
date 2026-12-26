@@ -321,7 +321,7 @@ pub async fn connect_tls_ws(opts: TlsClientOptions) -> io::Result<TlsWsClientStr
     let config = build_client_config(opts.ca_pem.as_deref())?;
     let connector = TlsConnector::from(Arc::new(config));
 
-    let tcp = tokio::time::timeout(opts.timeout, TcpStream::connect(opts.server))
+    let tcp = tokio::time::timeout(opts.timeout, crate::connect_tcp(opts.server))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"))??;
     let _ = tcp.set_nodelay(true);

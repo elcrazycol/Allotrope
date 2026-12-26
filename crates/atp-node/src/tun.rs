@@ -621,110 +621,98 @@ pub fn add_route(name: &str, cidr: &str) -> io::Result<()> {
 /// verified. Refuses to continue if the default route already points into
 /// another VPN/TUN interface.
 #[cfg(target_os = "macos")]
+fn is_virtual_interface(iface: &str) -> bool {
+    iface.starts_with("utun")
+        || iface.starts_with("ipsec")
+        || iface.starts_with("ppp")
+        || iface.starts_with("gif")
+        || iface.starts_with("stf")
+}
+
+#[cfg(target_os = "macos")]
+fn parse_route_fields(out: &str) -> (Option<String>, Option<String>) {
+    let mut gateway = None;
+    let mut interface = None;
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("gateway:") {
+            gateway = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("interface:") {
+            interface = Some(v.trim().to_string());
+        }
+    }
+    (gateway, interface)
+}
+
+/// Physical interface carrying the real default route. Unlike `route get
+/// default`, this keeps working when another VPN/TUN (Mihomo, Amnezia, etc.)
+/// has installed its own global default route: we scan the routing table for
+/// the remaining physical default instead of giving up.
+#[cfg(target_os = "macos")]
+pub fn physical_default_interface() -> Option<String> {
+    if let Ok(def) = run_command(
+        "/sbin/route",
+        &["-n".into(), "get".into(), "default".into()],
+    ) {
+        if let (_, Some(iface)) = parse_route_fields(&def) {
+            if !is_virtual_interface(&iface) {
+                return Some(iface);
+            }
+        }
+    }
+    let table = run_command(
+        "/usr/sbin/netstat",
+        &["-rn".into(), "-f".into(), "inet".into()],
+    )
+    .ok()?;
+    for line in table.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.first().copied() == Some("default")
+            && cols.len() >= 4
+            && !is_virtual_interface(cols[3])
+        {
+            return Some(cols[3].to_string());
+        }
+    }
+    None
+}
+
+/// Remove any stale host route for the server IP. Carrier sockets are pinned
+/// to the physical interface (`IP_BOUND_IF`), so no extra host route is
+/// needed; stale static routes left behind by an older build (or a previous
+/// network) caused `EADDRNOTAVAIL` (os error 49) when another VPN/TUN owned
+/// the default route.
+#[cfg(target_os = "macos")]
 pub fn ensure_server_bypass(server_ip: Ipv4Addr) -> io::Result<()> {
     let ip = server_ip.to_string();
     let route = "/sbin/route";
-
-    let parse = |out: &str| -> (Option<String>, Option<String>) {
-        let mut gateway = None;
-        let mut interface = None;
-        for line in out.lines() {
-            let line = line.trim();
-            if let Some(v) = line.strip_prefix("gateway:") {
-                gateway = Some(v.trim().to_string());
-            } else if let Some(v) = line.strip_prefix("interface:") {
-                interface = Some(v.trim().to_string());
-            }
-        }
-        (gateway, interface)
-    };
-    let is_virtual = |iface: &str| {
-        iface.starts_with("utun")
-            || iface.starts_with("ipsec")
-            || iface.starts_with("ppp")
-            || iface.starts_with("gif")
-            || iface.starts_with("stf")
-    };
-
-    let def = run_command(route, &["-n".into(), "get".into(), "default".into()])
-        .map_err(|e| io::Error::other(format!("cannot read default route: {e}")))?;
-    let (def_gw, def_iface) = parse(&def);
-    let def_iface =
-        def_iface.ok_or_else(|| io::Error::other("cannot determine default interface"))?;
-    if is_virtual(&def_iface) {
-        return Err(io::Error::other(format!(
-            "default route goes through {def_iface} (another VPN/TUN is active); disable Mihomo/Amnezia/other tunnel before `atp tun`"
-        )));
-    }
-
-    // Prefer the existing route to the server if it is already physical
-    // (handles the case when the server is on a non-default interface).
-    let (mut target_gw, mut target_iface) = (def_gw, def_iface);
-    if let Ok(cur) = run_command(route, &["-n".into(), "get".into(), ip.clone()]) {
-        let (gw, iface) = parse(&cur);
-        if let Some(iface) = iface {
-            if !is_virtual(&iface) {
-                target_iface = iface;
-                if gw.is_some() {
-                    target_gw = gw;
-                }
-            }
-        }
-    }
-
-    // Replace a possibly stale host route from a previous network.
     let _ = run_command(
         route,
         &["-n".into(), "delete".into(), "-host".into(), ip.clone()],
     );
-    let mut installed = false;
-    if let Some(gw) = &target_gw {
-        if gw.parse::<Ipv4Addr>().is_ok()
-            && run_command(
-                route,
-                &[
-                    "-n".into(),
-                    "add".into(),
-                    "-host".into(),
-                    ip.clone(),
-                    gw.clone(),
-                ],
-            )
-            .is_ok()
-        {
-            installed = true;
-        }
-    }
-    if !installed {
-        run_command(
+    if let Some(iface) = physical_default_interface() {
+        let _ = run_command(
             route,
             &[
                 "-n".into(),
-                "add".into(),
+                "delete".into(),
                 "-host".into(),
-                ip.clone(),
-                "-interface".into(),
-                target_iface.clone(),
+                "-ifscope".into(),
+                iface,
+                ip,
             ],
-        )
-        .map_err(|e| {
-            io::Error::other(format!(
-                "cannot add bypass route for {ip} via {target_iface}: {e}"
-            ))
-        })?;
-    }
-
-    // Verify that the route to the server uses the physical interface.
-    let check = run_command(route, &["-n".into(), "get".into(), ip.clone()])?;
-    let (_, check_iface) = parse(&check);
-    if check_iface.as_deref() != Some(target_iface.as_str()) {
-        return Err(io::Error::other(format!(
-            "bypass route for {ip} resolved via {:?}, expected {target_iface}",
-            check_iface
-        )));
+        );
     }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+pub fn remove_server_bypass(server_ip: Ipv4Addr) {
+    let _ = ensure_server_bypass(server_ip);
+}
+
+#[cfg(target_os = "linux")]
+pub fn remove_server_bypass(_server_ip: Ipv4Addr) {}
 
 #[cfg(target_os = "linux")]
 pub fn ensure_server_bypass(server_ip: Ipv4Addr) -> io::Result<()> {

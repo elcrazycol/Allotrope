@@ -9,8 +9,14 @@
 //!
 //! Both implement [`Carrier`] and are interchangeable for the session layer.
 
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 
 use async_trait::async_trait;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -79,6 +85,149 @@ pub trait Carrier: Send {
     }
 }
 
+/// Index of the physical interface carrying the real default route on macOS.
+/// Works even when another VPN/TUN (Mihomo, Amnezia, etc.) owns the global
+/// default route: the socket itself is then pinned to the physical iface.
+#[cfg(target_os = "macos")]
+fn physical_interface_index() -> Option<u32> {
+    let is_virtual = |iface: &str| {
+        iface.starts_with("utun")
+            || iface.starts_with("ipsec")
+            || iface.starts_with("ppp")
+            || iface.starts_with("gif")
+            || iface.starts_with("stf")
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(out) = Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(iface) = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("interface:"))
+                .map(str::trim)
+            {
+                if !is_virtual(iface) {
+                    candidates.push(iface.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("/usr/sbin/netstat")
+        .args(["-rn", "-f", "inet"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.first().copied() == Some("default")
+                    && cols.len() >= 4
+                    && !is_virtual(cols[3])
+                {
+                    candidates.push(cols[3].to_string());
+                }
+            }
+        }
+    }
+    for iface in candidates {
+        if let Ok(c) = CString::new(iface) {
+            let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
+            if idx != 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Pin a socket to the physical interface on macOS (IP_BOUND_IF = 25), so
+/// carrier/probe traffic bypasses any other active TUN and our own tunnel.
+/// No-op on other platforms.
+pub fn bind_socket_to_physical(fd: std::os::fd::RawFd) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(idx) = physical_interface_index() {
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    25,
+                    &idx as *const u32 as *const libc::c_void,
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = fd;
+    Ok(())
+}
+
+/// Connect a TCP socket, pinned to the physical interface on macOS.
+pub async fn connect_tcp(server: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+    #[cfg(target_os = "macos")]
+    {
+        let domain = if server.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        if !server.ip().is_loopback() {
+            bind_socket_to_physical(socket.as_raw_fd())?;
+        }
+        let _ = socket.set_nodelay(true);
+        socket.set_nonblocking(true)?;
+        match socket.connect(&server.into()) {
+            Ok(()) => {}
+            Err(e)
+                if e.raw_os_error() == Some(libc::EINPROGRESS)
+                    || e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let std_stream: std::net::TcpStream = socket.into();
+        let tcp = tokio::net::TcpStream::from_std(std_stream)?;
+        tcp.writable().await?;
+        if let Some(err) = tcp.take_error()? {
+            return Err(err);
+        }
+        tcp.peer_addr()?;
+        Ok(tcp)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tokio::net::TcpStream::connect(server).await
+    }
+}
+
+/// Client UDP socket pinned to the physical interface on macOS.
+pub fn bind_udp_client(
+    addr: SocketAddr,
+    recv_buf: usize,
+    peer: SocketAddr,
+) -> io::Result<UdpSocket> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_recv_buffer_size(recv_buf);
+    let _ = sock.set_send_buffer_size(recv_buf);
+    if !peer.ip().is_loopback() {
+        bind_socket_to_physical(sock.as_raw_fd())?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
 /// Bind a UDP socket with enlarged socket buffers and convert it to Tokio.
 pub fn bind_udp(addr: SocketAddr, recv_buf: usize) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv6() {
@@ -118,6 +267,9 @@ impl UdpCarrier {
             let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
             let _ = sock.set_recv_buffer_size(DEFAULT_RECV_BUF);
             let _ = sock.set_send_buffer_size(DEFAULT_RECV_BUF);
+            if !server.ip().is_loopback() {
+                bind_socket_to_physical(sock.as_raw_fd())?;
+            }
             sock.set_nonblocking(true)?;
             sock.bind(&bind_addr.into())?;
             sock.connect(&server.into())?;

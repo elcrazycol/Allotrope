@@ -3,9 +3,9 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SubscriptionServer {
@@ -93,13 +93,28 @@ fn parse_url(url: &str) -> Result<(String, String, u16, String), String> {
 async fn http_get(url: &str) -> Result<(u16, Vec<u8>), String> {
     ensure_provider();
     let (scheme, host, port, path) = parse_url(url)?;
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| "таймаут подключения к серверу подписки".to_string())?
-    .map_err(|e| format!("не удалось подключиться к {host}:{port}: {e}"))?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("не удалось разрешить {host}: {e}"))?
+        .collect();
+    let mut tcp = None;
+    let mut last_error: Option<String> = None;
+    for addr in addrs {
+        match tokio::time::timeout(Duration::from_secs(10), atp_carriers::connect_tcp(addr)).await {
+            Ok(Ok(stream)) => {
+                tcp = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => last_error = Some(e.to_string()),
+            Err(_) => last_error = Some("таймаут подключения".to_string()),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        format!(
+            "не удалось подключиться к {host}:{port}: {}",
+            last_error.unwrap_or_else(|| "нет адресов".to_string())
+        )
+    })?;
     let _ = tcp.set_nodelay(true);
     let mut stream: Box<dyn IoStream> = if scheme == "https" {
         let mut roots = rustls::RootCertStore::empty();

@@ -41,7 +41,7 @@ use webrtc_srtp::option::{
 use webrtc_srtp::protection_profile::ProtectionProfile;
 
 use crate::stun::stun_binding_response;
-use crate::{bind_udp, unwrap, wrap, Carrier, DEFAULT_RECV_BUF};
+use crate::{bind_udp, bind_udp_client, unwrap, wrap, Carrier, DEFAULT_RECV_BUF};
 
 const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RTP_HEADER_LEN: usize = 12;
@@ -549,7 +549,7 @@ pub async fn connect_media_with_shaping(
     } else {
         "0.0.0.0:0".parse().expect("valid IPv4 bind addr")
     };
-    let socket = Arc::new(bind_udp(bind_addr, DEFAULT_RECV_BUF)?);
+    let socket = Arc::new(bind_udp_client(bind_addr, DEFAULT_RECV_BUF, server)?);
     let (dtls_tx, dtls_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (media_tx, media_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let router = spawn_client_router(Arc::clone(&socket), server, dtls_tx, media_tx);

@@ -662,6 +662,35 @@ async fn handle_ping_servers(shared: &Arc<Shared>, req: Request) -> Response {
     shared.response_full(true, None, Some(servers), None)
 }
 
+/// Install physical/scoped bypass routes for subscription hosts before any
+/// probe or carrier connect. This removes stale unscoped host routes left by
+/// older builds/network changes (the source of macOS os error 49 /
+/// EADDRNOTAVAIL on every subscription) and keeps traffic off other TUNs.
+async fn prepare_profile_bypasses(profile: &Profile) -> Vec<std::net::Ipv4Addr> {
+    let mut ips: Vec<std::net::Ipv4Addr> = Vec::new();
+    if !cfg!(target_os = "macos") {
+        return ips;
+    }
+    for server in &profile.servers {
+        let Ok(addrs) = tokio::net::lookup_host((server.host.as_str(), server.port)).await else {
+            continue;
+        };
+        for addr in addrs {
+            if let std::net::SocketAddr::V4(v4) = addr {
+                let ip = *v4.ip();
+                if ips.contains(&ip) {
+                    continue;
+                }
+                if let Err(e) = atp_node::tun::ensure_server_bypass(ip) {
+                    eprintln!("helper: bypass preflight for {ip}: {e}");
+                }
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
 async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
     let Some(key) = req.key.as_deref() else {
         return shared.response(false, Some("missing subscription key".to_string()));
@@ -730,6 +759,7 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
         .is_none();
     let join = tokio::spawn(async move {
         let mut forced_carrier: Option<String> = None;
+        let mut bypass_ips = prepare_profile_bypasses(&profile).await;
         let backup = setup_network().await;
         let result: Result<()> = loop {
             if *cancel_rx.borrow() {
@@ -814,6 +844,9 @@ async fn handle_connect(shared: &Arc<Shared>, req: Request) -> Response {
         if let Some(backup) = backup {
             restore_network(backup).await;
         }
+        for ip in bypass_ips.drain(..) {
+            atp_node::tun::remove_server_bypass(ip);
+        }
         if let Err(e) = result {
             status.set_error(format!("{e:#}"));
             eprintln!("helper: tunnel ended: {e:#}");
@@ -869,11 +902,7 @@ fn cmd_output(program: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn primary_service() -> Option<String> {
-    let route = cmd_output("/sbin/route", &["-n", "get", "default"])?;
-    let iface = route
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("interface:"))
-        .map(|s| s.trim().to_string())?;
+    let iface = atp_node::tun::physical_default_interface()?;
     let order = cmd_output("/usr/sbin/networksetup", &["-listnetworkserviceorder"])?;
     let mut pending_service: Option<String> = None;
     for line in order.lines() {
