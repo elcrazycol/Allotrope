@@ -677,13 +677,116 @@ pub fn physical_default_interface() -> Option<String> {
     None
 }
 
-/// Remove any stale host route for the server IP. Carrier sockets are pinned
-/// to the physical interface (`IP_BOUND_IF`), so no extra host route is
-/// needed; stale static routes left behind by an older build (or a previous
-/// network) caused `EADDRNOTAVAIL` (os error 49) when another VPN/TUN owned
-/// the default route.
+#[cfg(target_os = "macos")]
+fn physical_default_route() -> Option<(Option<String>, String)> {
+    if let Ok(def) = run_command(
+        "/sbin/route",
+        &["-n".into(), "get".into(), "default".into()],
+    ) {
+        let (gw, iface) = parse_route_fields(&def);
+        if let Some(iface) = iface {
+            if !is_virtual_interface(&iface) {
+                let gw = gw.filter(|g| g.parse::<Ipv4Addr>().is_ok());
+                return Some((gw, iface));
+            }
+        }
+    }
+    let table = run_command(
+        "/usr/sbin/netstat",
+        &["-rn".into(), "-f".into(), "inet".into()],
+    )
+    .ok()?;
+    for line in table.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.first().copied() == Some("default")
+            && cols.len() >= 4
+            && !is_virtual_interface(cols[3])
+        {
+            let gw = if cols[1].parse::<Ipv4Addr>().is_ok() {
+                Some(cols[1].to_string())
+            } else {
+                None
+            };
+            return Some((gw, cols[3].to_string()));
+        }
+    }
+    None
+}
+
+/// Install a host route for the server IP, scoped to the physical interface
+/// (`-ifscope en0`). This keeps carrier/probe sockets that are pinned to the
+/// physical interface working after our own TUN adds 0.0.0.0/1 and
+/// 128.0.0.0/1 routes, even when no other VPN is present and the physical
+/// default route is not itself marked IFSCOPE. Any stale unscoped or scoped
+/// /32 route is removed first.
 #[cfg(target_os = "macos")]
 pub fn ensure_server_bypass(server_ip: Ipv4Addr) -> io::Result<()> {
+    let ip = server_ip.to_string();
+    let route = "/sbin/route";
+    let (gw, iface) = physical_default_route().ok_or_else(|| {
+        io::Error::other("no physical default route found (is Wi-Fi/Ethernet connected?)")
+    })?;
+    let _ = run_command(
+        route,
+        &["-n".into(), "delete".into(), "-host".into(), ip.clone()],
+    );
+    let _ = run_command(
+        route,
+        &[
+            "-n".into(),
+            "delete".into(),
+            "-host".into(),
+            "-ifscope".into(),
+            iface.clone(),
+            ip.clone(),
+        ],
+    );
+    let mut installed = false;
+    if let Some(gw) = gw {
+        if run_command(
+            route,
+            &[
+                "-n".into(),
+                "add".into(),
+                "-host".into(),
+                "-ifscope".into(),
+                iface.clone(),
+                ip.clone(),
+                gw,
+            ],
+        )
+        .is_ok()
+        {
+            installed = true;
+        }
+    }
+    if !installed {
+        // Point-to-point / no gateway: let the kernel pick the interface link.
+        run_command(
+            route,
+            &[
+                "-n".into(),
+                "add".into(),
+                "-host".into(),
+                "-ifscope".into(),
+                iface.clone(),
+                ip.clone(),
+                "-interface".into(),
+                iface.clone(),
+            ],
+        )
+        .map_err(|e| {
+            io::Error::other(format!(
+                "cannot add scoped bypass route for {ip} via {iface}: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Best-effort removal of a host bypass route when a session ends.
+#[cfg(target_os = "macos")]
+pub fn remove_server_bypass(server_ip: Ipv4Addr) {
     let ip = server_ip.to_string();
     let route = "/sbin/route";
     let _ = run_command(
@@ -703,12 +806,6 @@ pub fn ensure_server_bypass(server_ip: Ipv4Addr) -> io::Result<()> {
             ],
         );
     }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-pub fn remove_server_bypass(server_ip: Ipv4Addr) {
-    let _ = ensure_server_bypass(server_ip);
 }
 
 #[cfg(target_os = "linux")]
