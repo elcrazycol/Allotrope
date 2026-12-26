@@ -649,7 +649,7 @@ fn spawn_reconnect(
     node: NodeHandle,
     events: mpsc::UnboundedReceiver<NodeEvent>,
     creds: ResumeCreds,
-) {
+) -> tokio::task::JoinHandle<()> {
     if target.verbose {
         eprintln!(
             "reconnect supervisor started (session {:08x}, {} failover server(s), {} protocol alternate(s))",
@@ -665,7 +665,7 @@ fn spawn_reconnect(
         node,
         events,
         creds,
-    ));
+    ))
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -1903,8 +1903,8 @@ async fn run_l3_internal(
         .iter()
         .map(|options| reconnect_target_from_l3(options, Some(status.clone())))
         .collect();
-    if has_reconnect {
-        spawn_reconnect(
+    let reconnect_task = if has_reconnect {
+        Some(spawn_reconnect(
             reconnect_target_from_l3(&active, Some(status.clone())),
             failover_targets,
             protocol_alternates,
@@ -1914,8 +1914,10 @@ async fn run_l3_internal(
                 session_id,
                 ticket: ticket.unwrap_or_default(),
             },
-        );
-    }
+        ))
+    } else {
+        None
+    };
     let (mut reader, mut writer) = dev.split();
 
     let writer_task = tokio::spawn(async move {
@@ -2080,6 +2082,9 @@ async fn run_l3_internal(
     ping_task.abort();
     health_task.abort();
     reconnect_watch_task.abort();
+    if let Some(task) = reconnect_task {
+        task.abort();
+    }
     // Ensure the node task (and its authenticated lease) is dropped promptly
     // when the tunnel is stopped by the user/caller.
     let _ = node.shutdown().await;

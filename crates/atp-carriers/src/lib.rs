@@ -179,7 +179,7 @@ pub async fn connect_tcp(server: SocketAddr) -> io::Result<tokio::net::TcpStream
             Domain::IPV4
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        if !server.ip().is_loopback() {
+        if !server.ip().is_loopback() && server.is_ipv4() {
             bind_socket_to_physical(socket.as_raw_fd())?;
         }
         let _ = socket.set_nodelay(true);
@@ -220,7 +220,7 @@ pub fn bind_udp_client(
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_recv_buffer_size(recv_buf);
     let _ = sock.set_send_buffer_size(recv_buf);
-    if !peer.ip().is_loopback() {
+    if !peer.ip().is_loopback() && peer.is_ipv4() {
         bind_socket_to_physical(sock.as_raw_fd())?;
     }
     sock.set_nonblocking(true)?;

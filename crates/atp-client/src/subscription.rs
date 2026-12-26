@@ -99,14 +99,35 @@ async fn http_get(url: &str) -> Result<(u16, Vec<u8>), String> {
         .collect();
     let mut tcp = None;
     let mut last_error: Option<String> = None;
-    for addr in addrs {
-        match tokio::time::timeout(Duration::from_secs(10), atp_carriers::connect_tcp(addr)).await {
+    for addr in &addrs {
+        match tokio::time::timeout(Duration::from_secs(10), atp_carriers::connect_tcp(*addr)).await
+        {
             Ok(Ok(stream)) => {
                 tcp = Some(stream);
                 break;
             }
             Ok(Err(e)) => last_error = Some(e.to_string()),
             Err(_) => last_error = Some("таймаут подключения".to_string()),
+        }
+    }
+    // Fallback to the normal system route (e.g. through the active VPN or
+    // another TUN) if pinning to the physical interface failed during a
+    // route transition.
+    if tcp.is_none() {
+        for addr in &addrs {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::TcpStream::connect(*addr),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => {
+                    tcp = Some(stream);
+                    break;
+                }
+                Ok(Err(e)) => last_error = Some(e.to_string()),
+                Err(_) => last_error = Some("таймаут подключения".to_string()),
+            }
         }
     }
     let tcp = tcp.ok_or_else(|| {

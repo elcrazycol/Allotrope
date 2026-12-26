@@ -538,6 +538,26 @@ pub async fn connect_media(server: SocketAddr) -> io::Result<MediaCarrier> {
     connect_media_with_shaping(server, MediaShaping::Plain).await
 }
 
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Like [`connect_media`], with an outbound media shaping profile.
 pub async fn connect_media_with_shaping(
     server: SocketAddr,
@@ -552,7 +572,14 @@ pub async fn connect_media_with_shaping(
     let socket = Arc::new(bind_udp_client(bind_addr, DEFAULT_RECV_BUF, server)?);
     let (dtls_tx, dtls_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (media_tx, media_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let router = spawn_client_router(Arc::clone(&socket), server, dtls_tx, media_tx);
+    // Guard aborts the UDP router task if the DTLS handshake is cancelled
+    // (e.g. ping probe timeout), otherwise its socket FD would leak forever.
+    let mut router = AbortOnDrop::new(spawn_client_router(
+        Arc::clone(&socket),
+        server,
+        dtls_tx,
+        media_tx,
+    ));
 
     let conn = Arc::new(PeerConn {
         socket: Arc::clone(&socket),
@@ -588,7 +615,7 @@ pub async fn connect_media_with_shaping(
         profile: pair.profile,
         shaping,
         _dtls: dtls,
-        router: Some(router),
+        router: router.take(),
     })
 }
 

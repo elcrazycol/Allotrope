@@ -47,6 +47,16 @@ cat > "$PLIST" <<PLIST
     <string>$LOG</string>
     <key>StandardErrorPath</key>
     <string>$LOG</string>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
 </dict>
 </plist>
 PLIST
